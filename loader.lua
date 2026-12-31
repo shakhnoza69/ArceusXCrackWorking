@@ -2,7 +2,18 @@
     Arceus UI loadstring loader (raw GitHub -> executor)
     Repo: https://github.com/shakhnoza69/ArceusXCrackWorking
     Paste into Arceus X (or any executor with game:HttpGet / request).
-    Auto-enables MOBILE_LITE on iOS/Android to avoid OOM crashes.
+
+    Mobile optimization (auto-enabled on iOS/Android):
+    - Keeps all backgrounds, panel frames, glows and icon orbs in lightweight
+      1-frame static mode (saves ~39 MB download + ~99% RAM/CPU vs stock).
+    - Skips raw/*.bin sprite downloads and disk saves.
+    - Clamps sprite atlas width to actual frame count (no 1024 px wasted rows).
+    - Runs LoadAnimations asynchronously so the UI shows up immediately.
+    - Falls back to translucent dark panels if EditableImage is unavailable.
+    - Optional overrides before running:
+        getgenv().__ARCEUS_MOBILE_LITE = true/false
+        getgenv().__ARCEUS_MOBILE_MAX_RES = 64   -- max sprite dimension (default 64)
+        getgenv().__ARCEUS_MOBILE_FRAMES = 1     -- 1 = static bg (fastest), >1 = animated
 ]]
 
 local BASE = "https://raw.githubusercontent.com/shakhnoza69/ArceusXCrackWorking/main"
@@ -30,15 +41,28 @@ local okPlatform, platform = pcall(function()
 end)
 if not okPlatform then platform = Enum.Platform.Unknown end
 
-local MOBILE_LITE = genv.__ARCEUS_MOBILE_LITE == true
-    or platform == Enum.Platform.IOS
-    or platform == Enum.Platform.Android
+local MOBILE_LITE
+if genv.__ARCEUS_MOBILE_LITE ~= nil then
+    MOBILE_LITE = genv.__ARCEUS_MOBILE_LITE == true
+else
+    MOBILE_LITE = platform == Enum.Platform.IOS
+        or platform == Enum.Platform.Android
+end
+
+local MOBILE_MAX_RES = tonumber(genv.__ARCEUS_MOBILE_MAX_RES) or 64
+local MOBILE_FRAMES = math.max(1, math.floor(tonumber(genv.__ARCEUS_MOBILE_FRAMES) or 1))
+genv.__ARCEUS_MOBILE_MAX_RES = MOBILE_MAX_RES
+genv.__ARCEUS_MOBILE_FRAMES = MOBILE_FRAMES
+_G.__ARCEUS_MOBILE_MAX_RES = MOBILE_MAX_RES
+_G.__ARCEUS_MOBILE_FRAMES = MOBILE_FRAMES
 
 pcall(function()
     local _, name = identifyexecutor()
     print("[ArceusUI Loader] executor=" .. tostring(name)
         .. " platform=" .. tostring(platform)
-        .. " mobile_lite=" .. tostring(MOBILE_LITE))
+        .. " mobile_lite=" .. tostring(MOBILE_LITE)
+        .. " max_res=" .. tostring(MOBILE_MAX_RES)
+        .. " frames=" .. tostring(MOBILE_FRAMES))
 end)
 
 local function httpGet(url)
@@ -175,7 +199,20 @@ local SHALLOW_RECURSIVE = [[	local function recursive(dest: {any}, tab: SharedTa
 		return dest
 	end]]
 
--- Framework http:Get only tries _game:HttpGet(url, true), which returns nil on Fluxus.
+-- Guard http:Request against non-table req on pcall failure or nil response
+local OLD_HTTP_REQUEST_ERR = [[			if req == 404 then return false, {} end
+			if succ == false or req.Success == false then
+				self.OnErrorCodeRecived:Fire(req.StatusCode)
+				return false, req;
+			end]]
+
+local NEW_HTTP_REQUEST_ERR = [[			if req == 404 then return false, {} end
+			if succ == false or type(req) ~= "table" or req.Success == false then
+				self.OnErrorCodeRecived:Fire(type(req) == "table" and req.StatusCode or 0)
+				return false, req;
+			end]]
+
+-- Framework http:Get only tries _game:HttpGet(url, true), which returns nil on some executors.
 local OLD_HTTP_GET = [[		function http:Get(url: string)
 			local succ, res = pcall(function()
 				return wave.protected:IsStudio() and HTTP_SERVICE:GetAsync(url) or _game:HttpGet(url, true)
@@ -191,6 +228,30 @@ local NEW_HTTP_GET = [[		function http:Get(url: string)
 			
 			return succ and res or nil
 		end]]
+
+-- Prevent getInfos() / auth:GetVersion() from looping forever when retries = 0 and request fails
+local OLD_GET_INFOS = [[	local getInfos = framework.protected:GCProtect(function()
+		if not infos then
+			local res = exploit:LoadUrl(`{endpoints.arceus_v}/configs.json`, 0)
+			infos = framework.utils.http.json.decode(res)
+		end
+		
+		return infos
+	end)]]
+
+local NEW_GET_INFOS = [[	local getInfos = framework.protected:GCProtect(function()
+		if not infos then
+			local res = exploit:LoadUrl(`{endpoints.arceus_v}/configs.json`, 2)
+			local decoded = type(res) == "string" and framework.utils.http.json.decode(res)
+			infos = type(decoded) == "table" and decoded or {
+				authfile = false,
+				keyless = false,
+				version = { android = "0.0.0", android_vng = "0.0.0", ios = "0.0.0" }
+			}
+		end
+		
+		return infos
+	end)]]
 
 local OLD_PLUGINS = [[	local plugins = framework.protected:IsStudio() and require(script.Parent.Parent:WaitForChild("Arceus Plugins"):WaitForChild("Loader")) or
 		loadstring(framework.utils.http:Get(`{endpoints.arceus_neo}/plugin-loader`))(framework)]]
@@ -219,39 +280,31 @@ local OLD_LOAD_PLUGINS = [[		task.spawn(loadPlugins)]]
 local NEW_LOAD_PLUGINS = [[		-- MOBILE_LITE: skip plugin catalog download]]
 
 local OLD_USE_UND = [[framework.protected:UseUndetectedContent(not framework.protected:IsStudio())]]
-local NEW_USE_UND = [[framework.protected:UseUndetectedContent(false) -- MOBILE_LITE: no EditableImage asset conversions]]
+local NEW_USE_UND = [[framework.protected:UseUndetectedContent(false) -- MOBILE_LITE: skip rbxassetid->EditableImage conversion (procedural bgs still work)]]
 
--- Mobile OOM fixes: ~45 MB of raw animation buffers downloaded + decoded at startup.
-local OLD_ANIM_DOWNLOAD = [[	if not content and not raws:IsFile(id) and not utils.framework.protected:IsStudio() then
-		local res = utils.framework.dependencies.exploit:DownloadFile(`/raw/{id}`)
-		if res then raws:WriteFile(id, res)
-			content = res
-		end
-	end]]
+-- Clamp sprite atlas width to actual frame count so 1-frame static backgrounds
+-- allocate e.g. 64x36 (~9 KB) instead of 1024x36 (~144 KB).
+local OLD_ANIM_COMPUTE = [[			data.fpr = wave.utils.maths.floor(configs.md /data.resx)
+			data.efc = data.fpr *wave.utils.maths.floor(configs.md /data.resy)
+			data.efc = wave.utils.maths.min(data.den, data.efc)
+			data.ui = data.efc -1]]
 
-local NEW_ANIM_DOWNLOAD = [[	-- MOBILE_LITE: skip raw animation downloads (saves ~45 MB RAM/disk)
-	content = "" ]]
+local NEW_ANIM_COMPUTE = [[			data.fpr = wave.utils.maths.floor(configs.md /data.resx)
+			data.efc = data.fpr *wave.utils.maths.floor(configs.md /data.resy)
+			data.efc = wave.utils.maths.min(data.den, data.efc)
+			data.fpr = wave.utils.maths.max(1, wave.utils.maths.min(data.fpr, data.efc))
+			data.ui = data.efc -1]]
 
-local OLD_LOAD_ANIMS = [[function this:LoadAnimations()
-	for _, anim in ipairs(utils.anims) do
-		if not anim.Loaded then
-			anim:Generate()
-			anim:Save()
-			task.wait()
-		end
+-- Yield between generated frames so mobile UI never freezes even if frames > 1
+local OLD_ANIM_GEN_LOOP = [[			for idx=0, data.ui, 1 do
+				local col, row = idx %data.fpr, wave.utils.maths.floor(idx /data.fpr)]]
 
-		if anim.RenderOnLoad then
-			anim:Render()
-		end
-	end
-	utils.animsInitialized = true
-end]]
+local NEW_ANIM_GEN_LOOP = [[			for idx=0, data.ui, 1 do
+				if idx > 0 then task.wait() end
+				local col, row = idx %data.fpr, wave.utils.maths.floor(idx /data.fpr)]]
 
-local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
-	-- MOBILE_LITE: skip frame generation / rendering
-	utils.animsInitialized = true
-end]]
-
+-- Mobile: keep ALL backgrounds & decorations as tiny local 1-frame (or low-frame)
+-- procedural sprites without downloading the 39.3 MB axv5/raw/* buffers.
 local OLD_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {any}, frameGen: (idx: number, frames: number) -> buffer, priority: number, ...: any)
 	local quality = utils.framework.settings:GetDefaultSetting("Anim_Quality")
 	local res = options.Resolution
@@ -295,9 +348,127 @@ local OLD_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {an
 end]]
 
 local NEW_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {any}, frameGen: (idx: number, frames: number) -> buffer, priority: number, ...: any)
-	-- MOBILE_LITE: no animation bindings (avoids huge EditableImage allocations)
-	return nil
+	local maxRes = tonumber((typeof(getgenv) == "function" and getgenv() or _G).__ARCEUS_MOBILE_MAX_RES) or 64
+	local frames = math.max(1, math.floor(tonumber((typeof(getgenv) == "function" and getgenv() or _G).__ARCEUS_MOBILE_FRAMES) or 1))
+	local res = options.Resolution
+
+	if typeof(res) == "Vector2" then
+		local m = math.max(res.X, res.Y)
+		if m > maxRes then
+			local scale = maxRes / m
+			options.Resolution = Vector2.new(
+				math.max(8, math.floor(res.X * scale + 0.5)),
+				math.max(8, math.floor(res.Y * scale + 0.5))
+			)
+		end
+	else
+		local side = math.min(maxRes, 32)
+		options.Resolution = Vector2.new(side, side)
+	end
+
+	options.Density = frames
+	-- Skip 39.3 MB remote raw sprite download; generate tiny local sprite(s) instead
+	local anim = utils.framework.animator.fromRaw(id, options, "", frameGen)
+	anim.RenderOnLoad = options.RenderOnLoad
+	anim.Duration = options.Duration
+	anim.FixedResolution = options.Resolution
+	anim.__arceusOutputs = options.Outputs
+	anim.__arceusIsStatic = frames == 1
+
+	for _, tag in ipairs(options.Tags or {}) do
+		utils.animsTags[tag] = utils.animsTags[tag] or {}
+		utils.framework.utils.tables.insert(utils.animsTags[tag], anim)
+	end
+
+	function anim:Save()
+		-- MOBILE_LITE: skip writing raw sprite cache to disk
+	end
+
+	utils.framework.utils.tables.insert(utils.anims, anim)
+	return anim
 end]]
+
+-- Mobile LoadAnimations: pcall each animation, skip disk Save, apply clean dark
+-- translucent fallback if EditableImage is unsupported on this executor.
+local OLD_LOAD_ANIMS = [[function this:LoadAnimations()
+	for _, anim in ipairs(utils.anims) do
+		if not anim.Loaded then
+			anim:Generate()
+			anim:Save()
+			task.wait()
+		end
+
+		if anim.RenderOnLoad then
+			anim:Render()
+		end
+	end
+	utils.animsInitialized = true
+end]]
+
+local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
+	for _, anim in ipairs(utils.anims) do
+		if not anim.Loaded then
+			local ok, err = pcall(anim.Generate, anim)
+			if not ok then
+				warn("[ArceusUI Loader] bg generate failed for " .. tostring(anim.id) .. ": " .. tostring(err))
+			end
+			task.wait()
+		end
+
+		if anim.Loaded then
+			if anim.RenderOnLoad then
+				pcall(anim.Render, anim)
+			elseif anim.__arceusIsStatic then
+				pcall(anim.SetEnabled, anim, true)
+			end
+		else
+			-- Fallback when AssetService:CreateEditableImage is unavailable on mobile
+			local outputs = anim.__arceusOutputs
+			if type(outputs) == "table" then
+				for _, inst in ipairs(outputs) do
+					if typeof(inst) == "Instance" and inst:IsA("GuiObject") then
+						pcall(function()
+							local isImg = inst:IsA("ImageLabel") or inst:IsA("ImageButton")
+							if (not isImg or inst.Image == "") and inst.BackgroundTransparency >= 0.99 then
+								inst.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+								inst.BackgroundTransparency = 0.35
+							end
+						end)
+					end
+				end
+			end
+		end
+	end
+	utils.animsInitialized = true
+end]]
+
+-- Don't block ui:SetEnabled(true) while generating backgrounds
+local OLD_CALL_LOAD_ANIMS = [[	libgui:LoadAnimations()
+	ui:SetEnabled(true)]]
+
+local NEW_CALL_LOAD_ANIMS = [[	ui:SetEnabled(true)
+	task.spawn(function()
+		libgui:LoadAnimations()
+	end)]]
+
+-- Avoid crashing/freezing when changing Anim_Quality on mobile (also fixes FixedResolution Vector2 bug)
+local OLD_ANIM_QUALITY_HANDLER = [[		for _, anim in ipairs(utils.anims) do
+			local value = anim.FixedResolution or value
+
+			anim:Generate(utils:GetAnimationResolution(value), utils:GetAnimationDensity(value, anim.Duration))
+			anim:Save()
+
+			if anim.RenderOnLoad then anim:Render() end
+		end]]
+
+local NEW_ANIM_QUALITY_HANDLER = [[		-- MOBILE_LITE: keep lightweight mobile backgrounds on Anim_Quality change
+		for _, anim in ipairs(utils.anims) do
+			if not anim.Loaded then
+				pcall(anim.Generate, anim)
+				task.wait()
+			end
+			if anim.Loaded and anim.RenderOnLoad then pcall(anim.Render, anim) end
+		end]]
 
 local OLD_ANIM_QUALITY = [[			Anim_Quality = "High",]]
 local NEW_ANIM_QUALITY = [[			Anim_Quality = "Low",]]
@@ -305,7 +476,7 @@ local OLD_USER_INTRO = [[			User_Intro = true,]]
 local NEW_USER_INTRO = [[			User_Intro = false,]]
 
 -- Framework ProtectTable(wave) / deepForeach / deepCopy have no cycle guard either.
--- On Fluxus, wave.env contains cyclic globals -> "ArceusFramework.lua:621: stack overflow".
+-- On some mobile executors, wave.env contains cyclic globals -> "stack overflow".
 local OLD_PROTECT_DECL = [[	local protected, references, functions = {}, {}, {}]]
 local NEW_PROTECT_DECL = [[	local protected, references, functions, protectSeen = {}, {}, {}, {}]]
 
@@ -424,25 +595,31 @@ end
 local fw = sources["ArceusFramework.lua"]
 local ui = sources["ArceusUI.patched.lua"]
 
--- Always: fix env copy stack overflow + http:Get + plugin-loader nil call
+-- Always: cycle guards + HTTP safety + plugin-loader guard + non-infinite configs fetch
 fw = apply(fw, OLD_RECURSIVE, MOBILE_LITE and SHALLOW_RECURSIVE or NEW_RECURSIVE, "env copy guard")
 fw = apply(fw, OLD_PROTECT_DECL, NEW_PROTECT_DECL, "protectSeen upvalue")
 fw = apply(fw, OLD_DEEP, NEW_DEEP, "cycle-safe deepCopy/deepForeach")
 fw = apply(fw, OLD_PROTECT_TABLE, NEW_PROTECT_TABLE, "cycle-safe ProtectTable")
 fw = apply(fw, OLD_UTILS_DEEPCOPY, NEW_UTILS_DEEPCOPY, "cycle-safe utils.deepCopy")
 fw = apply(fw, OLD_UTILS_DEEPFOREACH, NEW_UTILS_DEEPFOREACH, "cycle-safe utils.deepForeach")
+fw = apply(fw, OLD_HTTP_REQUEST_ERR, NEW_HTTP_REQUEST_ERR, "safe http:Request error guard")
 fw = apply(fw, OLD_HTTP_GET, NEW_HTTP_GET, "multi-method http:Get")
+fw = apply(fw, OLD_ANIM_COMPUTE, NEW_ANIM_COMPUTE, "compact sprite atlas width")
+fw = apply(fw, OLD_ANIM_GEN_LOOP, NEW_ANIM_GEN_LOOP, "yield between generated frames")
+
+ui = apply(ui, OLD_GET_INFOS, NEW_GET_INFOS, "bounded configs.json retry")
 ui = apply(ui, OLD_PLUGINS, MOBILE_LITE and PLUGINS_DISABLED or NEW_PLUGINS,
     MOBILE_LITE and "skip plugins (mobile)" or "guarded plugin-loader")
 
 if MOBILE_LITE then
-    ui = apply(ui, OLD_ANIM_DOWNLOAD, NEW_ANIM_DOWNLOAD, "skip animation downloads")
-    ui = apply(ui, OLD_LOAD_ANIMS, NEW_LOAD_ANIMS, "skip animation generation")
-    ui = apply(ui, OLD_ADD_ANIMATION, NEW_ADD_ANIMATION, "disable animation bindings")
+    ui = apply(ui, OLD_ADD_ANIMATION, NEW_ADD_ANIMATION, "lightweight mobile backgrounds/decorations")
+    ui = apply(ui, OLD_LOAD_ANIMS, NEW_LOAD_ANIMS, "safe mobile LoadAnimations with fallback")
+    ui = apply(ui, OLD_CALL_LOAD_ANIMS, NEW_CALL_LOAD_ANIMS, "async LoadAnimations after showing UI")
+    ui = apply(ui, OLD_ANIM_QUALITY_HANDLER, NEW_ANIM_QUALITY_HANDLER, "safe Anim_Quality handler (mobile)")
     ui = apply(ui, OLD_ANIM_QUALITY, NEW_ANIM_QUALITY, "low animation quality")
     ui = apply(ui, OLD_USER_INTRO, NEW_USER_INTRO, "skip intro")
     ui = apply(ui, OLD_LOAD_PLUGINS, NEW_LOAD_PLUGINS, "skip plugin catalog")
-    ui = apply(ui, OLD_USE_UND, NEW_USE_UND, "disable EditableImage assets")
+    ui = apply(ui, OLD_USE_UND, NEW_USE_UND, "skip rbxassetid EditableImage conversion")
 end
 
 sources["ArceusFramework.lua"] = fw
