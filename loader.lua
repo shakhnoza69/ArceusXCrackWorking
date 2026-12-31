@@ -207,7 +207,16 @@ local NEW_PLUGINS = [[	local plugins = framework.protected:IsStudio() and requir
 			return {}
 		end)()]]
 
-local PLUGINS_DISABLED = [[	local plugins = {}]]
+local PLUGINS_DISABLED = [[	local plugins = {
+		OnPluginAdded = framework.signals.newEvent(),
+		OnPluginAtached = framework.signals.newEvent(),
+		OnPluginDetached = framework.signals.newEvent(),
+		OnPluginLoaded = framework.signals.newEvent(),
+		Load = function() end
+	}]]
+
+local OLD_LOAD_PLUGINS = [[		task.spawn(loadPlugins)]]
+local NEW_LOAD_PLUGINS = [[		-- MOBILE_LITE: skip plugin catalog download]]
 
 -- Mobile OOM fixes: ~45 MB of raw animation buffers downloaded + decoded at startup.
 local OLD_ANIM_DOWNLOAD = [[	if not content and not raws:IsFile(id) and not utils.framework.protected:IsStudio() then
@@ -381,6 +390,7 @@ if MOBILE_LITE then
     ui = apply(ui, OLD_LOAD_ANIMS, NEW_LOAD_ANIMS, "skip animation generation")
     ui = apply(ui, OLD_ANIM_QUALITY, NEW_ANIM_QUALITY, "low animation quality")
     ui = apply(ui, OLD_USER_INTRO, NEW_USER_INTRO, "skip intro")
+    ui = apply(ui, OLD_LOAD_PLUGINS, NEW_LOAD_PLUGINS, "skip plugin catalog")
 end
 
 sources["ArceusFramework.lua"] = fw
