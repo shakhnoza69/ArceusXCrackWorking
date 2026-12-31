@@ -28,6 +28,12 @@
         boolean properties and pause/resume MainFrame animations safely.
       * Fixes env.listfiles typo (`lisfiles`), LoadUrl nil `res.Body` crash,
         http:Request GET fallback, and DownloadFile 404/HTML validation.
+      * Filesystem safety net: executors that whitelist writefile extensions
+        (error `196: disallowed file extension`) refuse the UI's .ax configs,
+        extension-less raw sprites and cache files. Every FS function tries
+        the real executor one first, then falls back to an in-memory file
+        table (isfile/readfile/listfiles stay consistent), so a refused
+        write can never abort the UI.
       * Logs: ArceusUI/last_step.txt (current step) and ArceusUI/log.txt
         (warnings, HTTP failures, close/open steps).
 
@@ -48,6 +54,162 @@ if genv.__ARCEUS_UI_LOADER_LOADED or G.__ARCEUS_UI_LOADER_LOADED then
     warn("[ArceusUI Loader] Already loaded in this session. Rejoin and run again to restart.")
     return
 end
+
+-- ===== Filesystem safety net ==============================================
+-- Some executors (mobile builds, Lynx, ...) whitelist the file extensions
+-- writefile may create and throw e.g. `196: disallowed file extension`.
+-- The UI stores its configs as .ax files (.settings.ax / .license.ax /
+-- .plugins.ax / .version.ax / .cloudscripts.ax), writes extension-less raw
+-- sprites and cache assets, and the framework auto-saves settings on every
+-- change - a single refused write aborts the whole UI startup.
+-- Every FS function below calls the REAL executor function first (pcall) and
+-- silently falls back to an in-memory file table when the executor refuses.
+-- isfile / isfolder / readfile / listfiles stay consistent with the writes of
+-- the current session, so the UI keeps working end to end.
+-- Installed BEFORE the UI chunk runs: the adapter, the framework
+-- (wave.env.*) and the UI all capture these safe versions.
+do
+    local realWrite, realRead = writefile, readfile
+    local realIsFile, realIsFolder = isfile, isfolder
+    local realMakeFolder, realAppend = makefolder, appendfile
+    local realDelFile, realDelFolder, realListFiles = delfile, delfolder, listfiles
+
+    local memFiles, memFolders = {}, {}
+
+    local function pathOf(p)
+        return type(p) == "string" and p or tostring(p)
+    end
+
+    -- remember every parent folder of an in-memory file (for isfolder)
+    local function rememberDirs(path)
+        local dir = string.match(path, "^(.+)/[^/]+$")
+        while dir do
+            memFolders[dir] = true
+            dir = string.match(dir, "^(.+)/[^/]+$")
+        end
+    end
+
+    local function safeWriteFile(path, content)
+        path = pathOf(path)
+        if type(realWrite) == "function" then
+            local ok = pcall(realWrite, path, content)
+            if ok then return end
+        end
+        memFiles[path] = content == nil and "" or tostring(content)
+        rememberDirs(path)
+    end
+
+    local function safeReadFile(path)
+        path = pathOf(path)
+        if memFiles[path] ~= nil then return memFiles[path] end
+        if type(realRead) ~= "function" then return "" end
+        return realRead(path) -- stock behaviour kept (missing files still error)
+    end
+
+    local function safeIsFile(path)
+        path = pathOf(path)
+        if memFiles[path] ~= nil then return true end
+        if type(realIsFile) ~= "function" then return false end
+        local ok, res = pcall(realIsFile, path)
+        return ok and res == true
+    end
+
+    local function safeIsFolder(path)
+        path = pathOf(path)
+        if memFolders[path] then return true end
+        if type(realIsFolder) ~= "function" then return false end
+        local ok, res = pcall(realIsFolder, path)
+        return ok and res == true
+    end
+
+    local function safeMakeFolder(path)
+        path = pathOf(path)
+        memFolders[path] = true
+        rememberDirs(path)
+        if type(realMakeFolder) == "function" then pcall(realMakeFolder, path) end
+    end
+
+    local function safeAppendFile(path, content)
+        path = pathOf(path)
+        local extra = content == nil and "" or tostring(content)
+        if memFiles[path] ~= nil then
+            memFiles[path] = memFiles[path] .. extra
+            return
+        end
+        if type(realAppend) == "function" then
+            local ok = pcall(realAppend, path, content)
+            if ok then return end
+        end
+        local current = ""
+        if type(realRead) == "function" then
+            local ok, res = pcall(realRead, path)
+            if ok and type(res) == "string" then current = res end
+        end
+        safeWriteFile(path, current .. extra)
+    end
+
+    local function safeDelFile(path)
+        path = pathOf(path)
+        memFiles[path] = nil
+        if type(realDelFile) == "function" then pcall(realDelFile, path) end
+    end
+
+    local function safeDelFolder(path)
+        path = pathOf(path)
+        memFolders[path] = nil
+        local prefix = path .. "/"
+        for k in pairs(memFiles) do
+            if string.sub(k, 1, #prefix) == prefix then memFiles[k] = nil end
+        end
+        if type(realDelFolder) == "function" then pcall(realDelFolder, path) end
+    end
+
+    local function safeListFiles(path)
+        path = pathOf(path)
+        local out, seen = {}, {}
+        if type(realListFiles) == "function" then
+            local ok, res = pcall(realListFiles, path)
+            if ok and type(res) == "table" then
+                for _, f in ipairs(res) do
+                    out[#out + 1] = f
+                    seen[pathOf(f)] = true
+                end
+            end
+        end
+        local prefix = path .. "/"
+        for k in pairs(memFiles) do
+            if not seen[k] and string.sub(k, 1, #prefix) == prefix then
+                out[#out + 1] = k
+            end
+        end
+        return out
+    end
+
+    local function install(name, fn)
+        pcall(function() genv[name] = fn end)
+        if G ~= genv then pcall(function() G[name] = fn end) end
+    end
+
+    writefile = safeWriteFile
+    readfile = safeReadFile
+    isfile = safeIsFile
+    isfolder = safeIsFolder
+    makefolder = safeMakeFolder
+    appendfile = safeAppendFile
+    delfile = safeDelFile
+    delfolder = safeDelFolder
+    listfiles = safeListFiles
+    install("writefile", safeWriteFile)
+    install("readfile", safeReadFile)
+    install("isfile", safeIsFile)
+    install("isfolder", safeIsFolder)
+    install("makefolder", safeMakeFolder)
+    install("appendfile", safeAppendFile)
+    install("delfile", safeDelFile)
+    install("delfolder", safeDelFolder)
+    install("listfiles", safeListFiles)
+end
+-- ===== end filesystem safety net =====
 
 -- Compatibility shims (safe on both Arceus X and other executors)
 if not protectfunction then function protectfunction(f) return f end end
