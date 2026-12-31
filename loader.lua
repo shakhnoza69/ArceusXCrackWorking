@@ -218,6 +218,9 @@ local PLUGINS_DISABLED = [[	local plugins = {
 local OLD_LOAD_PLUGINS = [[		task.spawn(loadPlugins)]]
 local NEW_LOAD_PLUGINS = [[		-- MOBILE_LITE: skip plugin catalog download]]
 
+local OLD_USE_UND = [[framework.protected:UseUndetectedContent(not framework.protected:IsStudio())]]
+local NEW_USE_UND = [[framework.protected:UseUndetectedContent(false) -- MOBILE_LITE: no EditableImage asset conversions]]
+
 -- Mobile OOM fixes: ~45 MB of raw animation buffers downloaded + decoded at startup.
 local OLD_ANIM_DOWNLOAD = [[	if not content and not raws:IsFile(id) and not utils.framework.protected:IsStudio() then
 		local res = utils.framework.dependencies.exploit:DownloadFile(`/raw/{id}`)
@@ -247,6 +250,53 @@ end]]
 local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
 	-- MOBILE_LITE: skip frame generation / rendering
 	utils.animsInitialized = true
+end]]
+
+local OLD_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {any}, frameGen: (idx: number, frames: number) -> buffer, priority: number, ...: any)
+	local quality = utils.framework.settings:GetDefaultSetting("Anim_Quality")
+	local res = options.Resolution
+
+	options.Resolution = res or self:GetAnimationResolution(quality)
+	options.Density = options.Density or self:GetAnimationDensity(quality, options.Duration)
+
+	local raws = utils.framework.storage:GetDirectory("raw")
+	local content = options.raw
+
+	if not content and not raws:IsFile(id) and not utils.framework.protected:IsStudio() then
+		local res = utils.framework.dependencies.exploit:DownloadFile(`/raw/{id}`)
+		if res then raws:WriteFile(id, res)
+			content = res
+		end
+	end
+
+	local anim = utils.framework.animator.fromRaw(id, options, content or raws:ReadFile(id), frameGen)
+	anim.RenderOnLoad = options.RenderOnLoad
+	anim.Duration = options.Duration
+	anim.FixedResolution = res
+
+	for _, tag in ipairs(options.Tags or {}) do
+		utils.animsTags[tag] = utils.animsTags[tag] or {}
+		utils.framework.utils.tables.insert(utils.animsTags[tag], anim)
+	end
+
+	function anim:Save()
+		if not anim.Loaded then return end
+		raws:WriteFile(id, anim:GetRaw())
+	end
+
+	if utils.framework.protected:IsStudio() then
+		local fps = anim:GetMaxFPS();
+		(fps < 24 and utils.framework.console.warn or utils.framework.console.print
+		)(`Animation '{id}' running at max: {fps} FPS`)
+	end
+
+	utils.framework.utils.tables.insert(utils.anims, anim)
+	return anim
+end]]
+
+local NEW_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {any}, frameGen: (idx: number, frames: number) -> buffer, priority: number, ...: any)
+	-- MOBILE_LITE: no animation bindings (avoids huge EditableImage allocations)
+	return nil
 end]]
 
 local OLD_ANIM_QUALITY = [[			Anim_Quality = "High",]]
@@ -388,9 +438,11 @@ ui = apply(ui, OLD_PLUGINS, MOBILE_LITE and PLUGINS_DISABLED or NEW_PLUGINS,
 if MOBILE_LITE then
     ui = apply(ui, OLD_ANIM_DOWNLOAD, NEW_ANIM_DOWNLOAD, "skip animation downloads")
     ui = apply(ui, OLD_LOAD_ANIMS, NEW_LOAD_ANIMS, "skip animation generation")
+    ui = apply(ui, OLD_ADD_ANIMATION, NEW_ADD_ANIMATION, "disable animation bindings")
     ui = apply(ui, OLD_ANIM_QUALITY, NEW_ANIM_QUALITY, "low animation quality")
     ui = apply(ui, OLD_USER_INTRO, NEW_USER_INTRO, "skip intro")
     ui = apply(ui, OLD_LOAD_PLUGINS, NEW_LOAD_PLUGINS, "skip plugin catalog")
+    ui = apply(ui, OLD_USE_UND, NEW_USE_UND, "disable EditableImage assets")
 end
 
 sources["ArceusFramework.lua"] = fw
