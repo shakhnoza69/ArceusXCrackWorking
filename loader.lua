@@ -95,37 +95,54 @@ pcall(function()
 end)
 
 local function httpGet(url)
-    local lastErr
-    local function attempt(fn)
-        local ok, res = pcall(fn)
-        if ok and type(res) == "string" and #res > 0 then
-            if not res:find("404: Not Found", 1, true) and not res:lower():find("<!doctype html", 1, true) then
-                return res
-            end
-            lastErr = "HTTP 404 / HTML from " .. url
-        else
-            lastErr = tostring(res)
+    local lastErr = "no HTTP method returned a response"
+
+    for attempt = 1, 3 do
+        local methods = {}
+
+        methods[#methods + 1] = function()
+            return game:HttpGet(url, true)
         end
-        return nil
-    end
-
-    local body
-    body = attempt(function() return game:HttpGet(url, true) end)
-        or attempt(function() return httpget(url) end)
-        or attempt(function()
+        methods[#methods + 1] = function()
+            return httpget(url)
+        end
+        methods[#methods + 1] = function()
             local reqFn = request or http_request or (fluxus and fluxus.request)
-            local r = reqFn and reqFn({ Url = url, Method = "GET" })
-            return r and r.Body
-        end)
-        or attempt(function()
+            if not reqFn then return nil end
+            local r = reqFn({ Url = url, Method = "GET" })
+            if type(r) ~= "table" then return nil end
+            if r.StatusCode and (r.StatusCode < 200 or r.StatusCode >= 400) then return nil end
+            return r.Body
+        end
+        methods[#methods + 1] = function()
+            if not syn or type(syn.request) ~= "function" then return nil end
             local r = syn.request({ Url = url, Method = "GET" })
-            return r and r.Body
-        end)
+            if type(r) ~= "table" then return nil end
+            if r.StatusCode and (r.StatusCode < 200 or r.StatusCode >= 400) then return nil end
+            return r.Body
+        end
 
-    if not body then
-        error("[ArceusUI Loader] Failed to fetch " .. url .. " (" .. tostring(lastErr) .. ")", 0)
+        for _, fn in ipairs(methods) do
+            local ok, res = pcall(fn)
+            if ok and type(res) == "string" and #res > 0 then
+                local lower = res:lower()
+                if not res:find("404: Not Found", 1, true)
+                    and not lower:find("<!doctype html", 1, true)
+                    and not lower:find("<html", 1, true) then
+                    return res
+                end
+                lastErr = "HTTP 404 / HTML from " .. url
+            elseif not ok then
+                lastErr = tostring(res)
+            end
+        end
+
+        if attempt < 3 then
+            task.wait(MOBILE_LITE and 0.75 or 0.35)
+        end
     end
-    return body
+
+    error("[ArceusUI Loader] Failed to fetch " .. url .. " (" .. tostring(lastErr) .. ")", 0)
 end
 
 -- Expose the working HTTP getter to the framework/UI (mobile-safe: tries all HTTP APIs)
@@ -367,7 +384,10 @@ local OLD_ANIM_GENERATE = [[			for idx=0, data.ui, 1 do
 
 local NEW_ANIM_GENERATE = [[			if type(frameGen) ~= "function" then return self end
 			for idx=0, data.ui, 1 do
-				if idx > 0 then task.wait() end
+				if idx > 0 then
+					local g = typeof(getgenv) == "function" and getgenv() or _G
+					task.wait(g.__ARCEUS_MOBILE_LITE == true and 0.03 or 0.01)
+				end
 				local col, row = idx %data.fpr, wave.utils.maths.floor(idx /data.fpr)
 				local buff = buffer.create(data.resx * data.resy *4)
 
@@ -377,15 +397,15 @@ local NEW_ANIM_GENERATE = [[			if type(frameGen) ~= "function" then return self 
 
 				local okGen, genErr = pcall(frameGen, writePixel, data.res, idx, data.efc)
 				if not okGen then
-					warn("[ArceusUI Loader] frameGen error: " .. tostring(genErr))
-					return self
+					warn("[ArceusUI Loader] frameGen error on frame " .. tostring(idx) .. ": " .. tostring(genErr))
+				else
+					local okWrite, writeErr = pcall(edit.WritePixelsBuffer, edit, Vector2.new(col *data.resx, row *data.resy), data.res, buff)
+					if not okWrite then
+						warn("[ArceusUI Loader] WritePixelsBuffer error on frame " .. tostring(idx) .. ": " .. tostring(writeErr))
+					end
 				end
-				local okWrite, writeErr = pcall(edit.WritePixelsBuffer, edit, Vector2.new(col *data.resx, row *data.resy), data.res, buff)
-				if not okWrite then
-					warn("[ArceusUI Loader] WritePixelsBuffer error: " .. tostring(writeErr))
-					return self
-				end
-			end]]
+			end
+			return self]]
 
 -- Prevent getInfos() / auth:GetVersion() from looping forever when retries = 0 and request fails
 local OLD_GET_INFOS = [[	local getInfos = framework.protected:GCProtect(function()
@@ -678,11 +698,15 @@ local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
 			task.wait(isMobile and 0.08 or 0.02)
 		end
 
-		if anim.Loaded and anim.RenderOnLoad then
-			if log then log("render: " .. tostring(anim.id)) end
-			pcall(anim.Render, anim)
-		elseif anim.Loaded then
-			pcall(anim.SetEnabled, anim, true)
+		if anim.Loaded then
+			if anim.RenderOnLoad then
+				if log then log("render: " .. tostring(anim.id)) end
+				pcall(anim.Render, anim)
+			else
+				pcall(anim.SetEnabled, anim, true)
+			end
+		else
+			if log then log("generate_skipped_unloaded: " .. tostring(anim.id)) end
 		end
 	end
 	if log then log("load_anims_done") end
@@ -920,11 +944,22 @@ end
 
 genv.__ARCEUS_UI_LOADER_LOADED = true
 logStep("run_ui")
-local ok, runErr = pcall(chunk)
-if not ok then
-    genv.__ARCEUS_UI_LOADER_LOADED = nil
-    logStep("runtime_error: " .. tostring(runErr))
-    error("[ArceusUI Loader] Runtime error: " .. tostring(runErr), 0)
+if type(task) == "table" and type(task.spawn) == "function" then
+    task.spawn(function()
+        local ok, runErr = pcall(chunk)
+        if not ok then
+            genv.__ARCEUS_UI_LOADER_LOADED = nil
+            logStep("runtime_error: " .. tostring(runErr))
+            warn("[ArceusUI Loader] Runtime error: " .. tostring(runErr))
+        end
+    end)
+else
+    local ok, runErr = pcall(chunk)
+    if not ok then
+        genv.__ARCEUS_UI_LOADER_LOADED = nil
+        logStep("runtime_error: " .. tostring(runErr))
+        error("[ArceusUI Loader] Runtime error: " .. tostring(runErr), 0)
+    end
 end
 
 logStep("started")
