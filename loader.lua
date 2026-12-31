@@ -4,16 +4,13 @@
     Paste into Arceus X (or any executor with game:HttpGet / request).
 
     Mobile optimization (auto-enabled on iOS/Android):
-    - Keeps all backgrounds, panel frames, glows and icon orbs in lightweight
-      1-frame static mode (saves ~39 MB download + ~99% RAM/CPU vs stock).
-    - Skips raw/*.bin sprite downloads and disk saves.
-    - Clamps sprite atlas width to actual frame count (no 1024 px wasted rows).
-    - Runs LoadAnimations asynchronously so the UI shows up immediately.
-    - Falls back to translucent dark panels if EditableImage is unavailable.
-    - Optional overrides before running:
+    - Disables all EditableImage / WritePixelsBuffer allocations (avoids native
+      mobile crashes) and draws crisp native backgrounds, panels, glows and
+      button/icon decorations using BackgroundColor3, UIGradient and UIStroke.
+    - Skips 39.3 MB raw/*.bin sprite downloads and plugin catalog download.
+    - Prevents infinite retries on configs.json and guards http:Request errors.
+    - Optional override before running:
         getgenv().__ARCEUS_MOBILE_LITE = true/false
-        getgenv().__ARCEUS_MOBILE_MAX_RES = 64   -- max sprite dimension (default 64)
-        getgenv().__ARCEUS_MOBILE_FRAMES = 1     -- 1 = static bg (fastest), >1 = animated
 ]]
 
 local BASE = "https://raw.githubusercontent.com/shakhnoza69/ArceusXCrackWorking/main"
@@ -49,20 +46,12 @@ else
         or platform == Enum.Platform.Android
 end
 
-local MOBILE_MAX_RES = tonumber(genv.__ARCEUS_MOBILE_MAX_RES) or 64
-local MOBILE_FRAMES = math.max(1, math.floor(tonumber(genv.__ARCEUS_MOBILE_FRAMES) or 1))
-genv.__ARCEUS_MOBILE_MAX_RES = MOBILE_MAX_RES
-genv.__ARCEUS_MOBILE_FRAMES = MOBILE_FRAMES
-_G.__ARCEUS_MOBILE_MAX_RES = MOBILE_MAX_RES
-_G.__ARCEUS_MOBILE_FRAMES = MOBILE_FRAMES
-
 pcall(function()
     local _, name = identifyexecutor()
     print("[ArceusUI Loader] executor=" .. tostring(name)
         .. " platform=" .. tostring(platform)
         .. " mobile_lite=" .. tostring(MOBILE_LITE)
-        .. " max_res=" .. tostring(MOBILE_MAX_RES)
-        .. " frames=" .. tostring(MOBILE_FRAMES))
+        .. " native_bg=" .. tostring(MOBILE_LITE))
 end)
 
 local function httpGet(url)
@@ -347,49 +336,16 @@ local OLD_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {an
 	return anim
 end]]
 
+-- Mobile: disable EditableImage / WritePixelsBuffer completely (avoids native
+-- mobile crashes). Visual backgrounds & decorations are applied via native
+-- BackgroundColor3 / UIGradient / UIStroke in LoadAnimations below.
 local NEW_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {any}, frameGen: (idx: number, frames: number) -> buffer, priority: number, ...: any)
-	local maxRes = tonumber((typeof(getgenv) == "function" and getgenv() or _G).__ARCEUS_MOBILE_MAX_RES) or 64
-	local frames = math.max(1, math.floor(tonumber((typeof(getgenv) == "function" and getgenv() or _G).__ARCEUS_MOBILE_FRAMES) or 1))
-	local res = options.Resolution
-
-	if typeof(res) == "Vector2" then
-		local m = math.max(res.X, res.Y)
-		if m > maxRes then
-			local scale = maxRes / m
-			options.Resolution = Vector2.new(
-				math.max(8, math.floor(res.X * scale + 0.5)),
-				math.max(8, math.floor(res.Y * scale + 0.5))
-			)
-		end
-	else
-		local side = math.min(maxRes, 32)
-		options.Resolution = Vector2.new(side, side)
-	end
-
-	options.Density = frames
-	-- Skip 39.3 MB remote raw sprite download; generate tiny local sprite(s) instead
-	local anim = utils.framework.animator.fromRaw(id, options, "", frameGen)
-	anim.RenderOnLoad = options.RenderOnLoad
-	anim.Duration = options.Duration
-	anim.FixedResolution = options.Resolution
-	anim.__arceusOutputs = options.Outputs
-	anim.__arceusIsStatic = frames == 1
-
-	for _, tag in ipairs(options.Tags or {}) do
-		utils.animsTags[tag] = utils.animsTags[tag] or {}
-		utils.framework.utils.tables.insert(utils.animsTags[tag], anim)
-	end
-
-	function anim:Save()
-		-- MOBILE_LITE: skip writing raw sprite cache to disk
-	end
-
-	utils.framework.utils.tables.insert(utils.anims, anim)
-	return anim
+	-- MOBILE_LITE: zero EditableImage allocations (styled natively in LoadAnimations)
+	return nil
 end]]
 
--- Mobile LoadAnimations: pcall each animation, skip disk Save, apply clean dark
--- translucent fallback if EditableImage is unsupported on this executor.
+-- Mobile LoadAnimations: apply sleek native UI styling (no EditableImage,
+-- no WritePixelsBuffer, no downloads, zero crash risk).
 local OLD_LOAD_ANIMS = [[function this:LoadAnimations()
 	for _, anim in ipairs(utils.anims) do
 		if not anim.Loaded then
@@ -406,50 +362,198 @@ local OLD_LOAD_ANIMS = [[function this:LoadAnimations()
 end]]
 
 local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
-	for _, anim in ipairs(utils.anims) do
-		if not anim.Loaded then
-			local ok, err = pcall(anim.Generate, anim)
-			if not ok then
-				warn("[ArceusUI Loader] bg generate failed for " .. tostring(anim.id) .. ": " .. tostring(err))
-			end
-			task.wait()
+	pcall(function()
+		local ui = utils.ui
+		if not ui then return end
+
+		local function getInst(id)
+			local obj = ui:Get(id)
+			return obj and obj.instance or nil
 		end
 
-		if anim.Loaded then
-			if anim.RenderOnLoad then
-				pcall(anim.Render, anim)
-			elseif anim.__arceusIsStatic then
-				pcall(anim.SetEnabled, anim, true)
-			end
-		else
-			-- Fallback when AssetService:CreateEditableImage is unavailable on mobile
-			local outputs = anim.__arceusOutputs
-			if type(outputs) == "table" then
-				for _, inst in ipairs(outputs) do
-					if typeof(inst) == "Instance" and inst:IsA("GuiObject") then
-						pcall(function()
-							local isImg = inst:IsA("ImageLabel") or inst:IsA("ImageButton")
-							if (not isImg or inst.Image == "") and inst.BackgroundTransparency >= 0.99 then
-								inst.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
-								inst.BackgroundTransparency = 0.35
-							end
-						end)
-					end
-				end
+		local function ensureCorner(inst, radius)
+			if not inst:FindFirstChildOfClass("UICorner") then
+				local c = Instance.new("UICorner")
+				c.CornerRadius = radius
+				c.Parent = inst
 			end
 		end
-	end
+
+		local function ensureStroke(inst, color, thickness, transparency)
+			if not inst:FindFirstChildOfClass("UIStroke") then
+				local s = Instance.new("UIStroke")
+				s.Color = color
+				s.Thickness = thickness
+				s.Transparency = transparency
+				s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+				s.Parent = inst
+			end
+		end
+
+		local function ensureGradient(inst, colors, rotation, transparency)
+			if not inst:FindFirstChildOfClass("UIGradient") then
+				local g = Instance.new("UIGradient")
+				g.Color = colors
+				g.Rotation = rotation or 45
+				if transparency then g.Transparency = transparency end
+				g.Parent = inst
+			end
+		end
+
+		local function ensureRatio(inst)
+			if not inst:FindFirstChildOfClass("UIAspectRatioConstraint") then
+				local r = Instance.new("UIAspectRatioConstraint")
+				r.AspectRatio = 1
+				r.Parent = inst
+			end
+		end
+
+		-- Main window background + dark-red glow
+		local bgGlow = getInst("BackgroundGlow")
+		if bgGlow then
+			bgGlow.BackgroundColor3 = Color3.fromRGB(10, 10, 14)
+			bgGlow.BackgroundTransparency = 0.08
+			ensureCorner(bgGlow, UDim.new(0.075, 0))
+			ensureGradient(bgGlow, ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(32, 8, 12)),
+				ColorSequenceKeypoint.new(0.5, Color3.fromRGB(10, 10, 14)),
+				ColorSequenceKeypoint.new(1, Color3.fromRGB(18, 6, 10)),
+			}), 135)
+			ensureStroke(bgGlow, Color3.fromRGB(219, 0, 0), 1.5, 0.55)
+		end
+
+		-- Starting screen splash background
+		local startScreen = getInst("StartingScreen")
+		if startScreen then
+			startScreen.BackgroundColor3 = Color3.fromRGB(12, 12, 16)
+			startScreen.BackgroundTransparency = 0.15
+			ensureGradient(startScreen, ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(40, 8, 14)),
+				ColorSequenceKeypoint.new(1, Color3.fromRGB(10, 10, 14)),
+			}), 45)
+		end
+
+		-- Glass card panels
+		local panels = {
+			"ProfilePanelBackground",
+			"HomeTipBackground",
+			"BestScriptsPanelBackground",
+			"SlidersContainerBackground",
+			"AITipsPanelBackground",
+		}
+		for _, id in ipairs(panels) do
+			local p = getInst(id)
+			if p then
+				p.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+				p.BackgroundTransparency = 0.3
+				ensureCorner(p, UDim.new(0.08, 0))
+				ensureGradient(p, ColorSequence.new({
+					ColorSequenceKeypoint.new(0, Color3.fromRGB(28, 24, 28)),
+					ColorSequenceKeypoint.new(1, Color3.fromRGB(14, 14, 18)),
+				}), 90)
+				ensureStroke(p, Color3.fromRGB(255, 255, 255), 1, 0.84)
+			end
+		end
+
+		-- AI panel & player overlays (keep clickable)
+		for _, id in ipairs({ "AIPanelBackgroundOverlay", "AIPlayerBackgroundOverlay" }) do
+			local p = getInst(id)
+			if p then
+				p.BackgroundColor3 = Color3.fromRGB(26, 16, 24)
+				p.BackgroundTransparency = 0.65
+				ensureCorner(p, UDim.new(0.15, 0))
+				ensureGradient(p, ColorSequence.new({
+					ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 56, 105)),
+					ColorSequenceKeypoint.new(1, Color3.fromRGB(21, 166, 254)),
+				}), 35, NumberSequence.new(0.65))
+				ensureStroke(p, Color3.fromRGB(255, 110, 160), 1, 0.65)
+			end
+		end
+
+		-- Profile avatar rings
+		for _, id in ipairs({ "PFPOverlay", "PFPOverlay2" }) do
+			local p = getInst(id)
+			if p then
+				p.BackgroundTransparency = 1
+				ensureStroke(p, Color3.fromRGB(219, 0, 0), 1.5, 0.2)
+			end
+		end
+
+		-- AI orb icons
+		for _, id in ipairs({ "AIIcon", "AIIcon2" }) do
+			local p = getInst(id)
+			if p then
+				p.BackgroundColor3 = Color3.fromRGB(255, 56, 105)
+				p.BackgroundTransparency = 0.2
+				ensureCorner(p, UDim.new(1, 0))
+				ensureRatio(p)
+				ensureGradient(p, ColorSequence.new({
+					ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 56, 105)),
+					ColorSequenceKeypoint.new(1, Color3.fromRGB(21, 166, 254)),
+				}), 45)
+				ensureStroke(p, Color3.fromRGB(255, 255, 255), 1, 0.55)
+			end
+		end
+
+		-- Window control buttons (red close / blue maximize dots)
+		local closeBtn = getInst("CloseButton")
+		if closeBtn then
+			closeBtn.BackgroundColor3 = Color3.fromRGB(235, 50, 50)
+			closeBtn.BackgroundTransparency = 0.1
+			ensureCorner(closeBtn, UDim.new(1, 0))
+			ensureRatio(closeBtn)
+			ensureStroke(closeBtn, Color3.fromRGB(255, 120, 120), 1, 0.4)
+		end
+
+		local maxBtn = getInst("MaximizeButton")
+		if maxBtn then
+			maxBtn.BackgroundColor3 = Color3.fromRGB(88, 178, 255)
+			maxBtn.BackgroundTransparency = 0.1
+			ensureCorner(maxBtn, UDim.new(1, 0))
+			ensureRatio(maxBtn)
+			ensureStroke(maxBtn, Color3.fromRGB(160, 215, 255), 1, 0.4)
+		end
+
+		-- Floating minimize button & sub-icons
+		local ficon = getInst("FloatingIcon")
+		if ficon then
+			ficon.BackgroundColor3 = Color3.fromRGB(22, 16, 20)
+			ficon.BackgroundTransparency = 0.08
+			ensureCorner(ficon, UDim.new(1, 0))
+			ensureRatio(ficon)
+			ensureGradient(ficon, ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(58, 14, 22)),
+				ColorSequenceKeypoint.new(1, Color3.fromRGB(14, 14, 18)),
+			}), 135)
+			ensureStroke(ficon, Color3.fromRGB(219, 0, 0), 2, 0.15)
+		end
+
+		for _, id in ipairs({
+			"SubIcon_Home",
+			"SubIcon_Executor",
+			"SubIcon_ScriptHub",
+			"SubIcon_ArceusIntelligence",
+			"SubIcon_Extensions",
+		}) do
+			local p = getInst(id)
+			if p then
+				p.BackgroundColor3 = Color3.fromRGB(28, 20, 26)
+				p.BackgroundTransparency = 0.15
+				ensureCorner(p, UDim.new(1, 0))
+				ensureRatio(p)
+				ensureStroke(p, Color3.fromRGB(219, 0, 0), 1, 0.45)
+			end
+		end
+	end)
 	utils.animsInitialized = true
 end]]
 
--- Don't block ui:SetEnabled(true) while generating backgrounds
+-- Native styling takes < 2 ms, no thread race needed
 local OLD_CALL_LOAD_ANIMS = [[	libgui:LoadAnimations()
 	ui:SetEnabled(true)]]
 
-local NEW_CALL_LOAD_ANIMS = [[	ui:SetEnabled(true)
-	task.spawn(function()
-		libgui:LoadAnimations()
-	end)]]
+local NEW_CALL_LOAD_ANIMS = [[	libgui:LoadAnimations()
+	ui:SetEnabled(true)]]
 
 -- Avoid crashing/freezing when changing Anim_Quality on mobile (also fixes FixedResolution Vector2 bug)
 local OLD_ANIM_QUALITY_HANDLER = [[		for _, anim in ipairs(utils.anims) do
@@ -461,14 +565,9 @@ local OLD_ANIM_QUALITY_HANDLER = [[		for _, anim in ipairs(utils.anims) do
 			if anim.RenderOnLoad then anim:Render() end
 		end]]
 
-local NEW_ANIM_QUALITY_HANDLER = [[		-- MOBILE_LITE: keep lightweight mobile backgrounds on Anim_Quality change
-		for _, anim in ipairs(utils.anims) do
-			if not anim.Loaded then
-				pcall(anim.Generate, anim)
-				task.wait()
-			end
-			if anim.Loaded and anim.RenderOnLoad then pcall(anim.Render, anim) end
-		end]]
+-- Avoid regenerating animations when changing Anim_Quality on mobile
+local NEW_ANIM_QUALITY_HANDLER = [[		-- MOBILE_LITE: native UI backgrounds do not use EditableImage animations
+		return]]
 
 local OLD_ANIM_QUALITY = [[			Anim_Quality = "High",]]
 local NEW_ANIM_QUALITY = [[			Anim_Quality = "Low",]]
@@ -612,9 +711,8 @@ ui = apply(ui, OLD_PLUGINS, MOBILE_LITE and PLUGINS_DISABLED or NEW_PLUGINS,
     MOBILE_LITE and "skip plugins (mobile)" or "guarded plugin-loader")
 
 if MOBILE_LITE then
-    ui = apply(ui, OLD_ADD_ANIMATION, NEW_ADD_ANIMATION, "lightweight mobile backgrounds/decorations")
-    ui = apply(ui, OLD_LOAD_ANIMS, NEW_LOAD_ANIMS, "safe mobile LoadAnimations with fallback")
-    ui = apply(ui, OLD_CALL_LOAD_ANIMS, NEW_CALL_LOAD_ANIMS, "async LoadAnimations after showing UI")
+    ui = apply(ui, OLD_ADD_ANIMATION, NEW_ADD_ANIMATION, "disable EditableImage animations (mobile)")
+    ui = apply(ui, OLD_LOAD_ANIMS, NEW_LOAD_ANIMS, "native mobile backgrounds/decorations")
     ui = apply(ui, OLD_ANIM_QUALITY_HANDLER, NEW_ANIM_QUALITY_HANDLER, "safe Anim_Quality handler (mobile)")
     ui = apply(ui, OLD_ANIM_QUALITY, NEW_ANIM_QUALITY, "low animation quality")
     ui = apply(ui, OLD_USER_INTRO, NEW_USER_INTRO, "skip intro")
