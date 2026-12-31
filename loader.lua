@@ -7,16 +7,21 @@
     - Keeps the EXACT original Arceus X v5 procedural backgrounds, panels,
       glows, icons and shaders.
     - No fake UIGradient / UIStroke / custom shapes.
-    - Mobile optimizations (auto-enabled on iOS/Android):
-      * Uses compact local shader sprites by default instead of downloading
-        39.3 MB of raw/*.bin buffers at startup.
-      * Clamps sprite atlas width to actual frame count (no 1024 px wasted rows).
-      * Skips unused intro BackgroundOverlay when User_Intro = false.
-      * Yields between EditableImage creations so mobile does not spike/crash.
-      * Logs each step to ArceusUI/last_step.txt so you can inspect crashes
-        even when the console closes with the app.
-      * Fixes http:Request error crash and configs.json infinite retry loop.
-      * Opens MainFrame after StartingScreen instead of auto-minimizing.
+    - Desktop & Mobile fixes:
+      * Falls back to standard Image/Asset assignment if CreateEditableImageAsync
+        fails on external rbxassetid:// assets (fixes missing icons/images).
+      * Guards animator Generate/Save/Render with pcall and safe frameGen checks
+        so a single failed sprite never aborts all remaining animations or UI startup.
+      * Fixes env.listfiles typo (`lisfiles`), LoadUrl nil `res.Body` crash,
+        http:Request GET fallback, and DownloadFile 404/HTML validation.
+      * Mobile optimizations (auto-enabled on iOS/Android):
+        - Uses compact local shader sprites by default instead of downloading
+          39.3 MB of raw/*.bin buffers at startup.
+        - Clamps sprite atlas width to actual frame count (no 1024 px wasted rows).
+        - Skips unused intro BackgroundOverlay when User_Intro = false.
+        - Yields between EditableImage creations so mobile does not spike/crash.
+        - Logs each step to ArceusUI/last_step.txt.
+        - Opens MainFrame after StartingScreen and renders MainFrame animations.
 
     Optional overrides before running:
         getgenv().__ARCEUS_MOBILE_LITE = true/false
@@ -108,7 +113,8 @@ local function httpGet(url)
     body = attempt(function() return game:HttpGet(url, true) end)
         or attempt(function() return httpget(url) end)
         or attempt(function()
-            local r = request({ Url = url, Method = "GET" })
+            local reqFn = request or http_request or (fluxus and fluxus.request)
+            local r = reqFn and reqFn({ Url = url, Method = "GET" })
             return r and r.Body
         end)
         or attempt(function()
@@ -142,8 +148,8 @@ local function apply(src, old, new, label)
     return src
 end
 
--- Stock recursive({}, env.getgenv()) in ArceusFramework.lua:499 has no cycle guard
--- and dies with "stack overflow" on mobile executors whose globals contain cyclic tables.
+-- Stock recursive({}, env.getgenv()) in ArceusFramework.lua has no cycle guard
+-- and dies with "stack overflow" on executors whose globals contain cyclic tables.
 local OLD_RECURSIVE = [[	local function recursive(dest: {any}, tab: SharedTable)
 		env.protectfunction(dest)
 		
@@ -223,18 +229,111 @@ local SHALLOW_RECURSIVE = [[	local function recursive(dest: {any}, tab: SharedTa
 		return dest
 	end]]
 
--- Guard http:Request against non-table req on pcall failure or nil response
-local OLD_HTTP_REQUEST_ERR = [[			if req == 404 then return false, {} end
+-- Fix lisfiles typo in ArceusFramework.lua
+local OLD_LISTFILES_TYPO = [[	env.listfiles = env.GCProtectedFunction(lisfiles or notFound)]]
+local NEW_LISTFILES_TYPO = [[	env.listfiles = env.GCProtectedFunction(listfiles or notFound)]]
+
+-- Fallback to standard asset assignment when CreateEditableImageAsync fails on external rbxassetid:// assets
+local OLD_GET_UND_ASYNC = [[		assetsCache[contentId] = assetsCache[contentId] or
+			(isImage and Content.fromObject(as:CreateEditableImageAsync(contentId, options))
+				or Content.fromObject(as:CreateEditableMeshAsync(contentId, options)))
+
+		return assetsCache[contentId] or Content.none]]
+
+local NEW_GET_UND_ASYNC = [==[		if not assetsCache[contentId] then
+			local ok, obj = pcall(function()
+				return isImage and as:CreateEditableImageAsync(contentId, options)
+					or as:CreateEditableMeshAsync(contentId, options)
+			end)
+			if ok and obj then
+				assetsCache[contentId] = Content.fromObject(obj)
+			end
+		end
+
+		return assetsCache[contentId]]==]
+
+local OLD_GET_INST_UND = [[							local s, callback = pcall(f, instance, v)					
+							instance:GetPropertyChangedSignal(i):Connect(function()
+								local cid = instance[i]
+								if cid == "" then return end
+									
+								instance[i] = ""
+								if callback and typeof(callback) == "function" then
+									pcall(callback, cid)
+								else
+									pcall(f, instance, cid)
+								end
+							end)]]
+
+local NEW_GET_INST_UND = [==[							local s, callback = pcall(f, instance, v)
+							if not s or (typeof(props) ~= "function" and not instance[props[1]]) then
+								instance[i] = v
+							end
+							instance:GetPropertyChangedSignal(i):Connect(function()
+								local cid = instance[i]
+								if cid == "" or cid == v then return end
+									
+								if callback and typeof(callback) == "function" then
+									local okCb = pcall(callback, cid)
+									if okCb then instance[i] = "" end
+								else
+									local okF = pcall(f, instance, cid)
+									if okF and (typeof(props) == "function" or instance[props[1]]) then
+										instance[i] = ""
+									end
+								end
+							end)]==]
+
+-- Guard http:Request against non-table req and fallback to __ARCEUS_HTTP_GET on GET
+local OLD_HTTP_REQUEST = [[		function http:Request(url: string, method: string?, headers: {any}?, body: any?): string
+			if not wave.env.request then
+				return false, "Requests are not supported by the executor."
+			end
+
+			local succ, req = pcall(wave.env.request, {
+				Url = url,
+				Method = method or "GET",
+				Headers = headers,
+				Body = type(body) == "table" and self.json.encode(body) or body
+			});
+
+			if req == 404 then return false, {} end
 			if succ == false or req.Success == false then
 				self.OnErrorCodeRecived:Fire(req.StatusCode)
 				return false, req;
-			end]]
+			end
 
-local NEW_HTTP_REQUEST_ERR = [[			if req == 404 then return false, {} end
-			if succ == false or type(req) ~= "table" or req.Success == false then
-				self.OnErrorCodeRecived:Fire(type(req) == "table" and req.StatusCode or 0)
-				return false, req;
-			end]]
+			return req;
+		end]]
+
+local NEW_HTTP_REQUEST = [[		function http:Request(url: string, method: string?, headers: {any}?, body: any?): string
+			local isGet = (not method or method == "GET") and not headers and not body
+			if wave.env.request then
+				local succ, req = pcall(wave.env.request, {
+					Url = url,
+					Method = method or "GET",
+					Headers = headers,
+					Body = type(body) == "table" and self.json.encode(body) or body
+				});
+
+				if succ and type(req) == "table" and req.Success ~= false and (not req.StatusCode or (req.StatusCode >= 200 and req.StatusCode < 400)) then
+					return req
+				end
+				if not isGet then
+					self.OnErrorCodeRecived:Fire(type(req) == "table" and req.StatusCode or 0)
+					return false, req
+				end
+			end
+
+			if isGet and __ARCEUS_HTTP_GET then
+				local ok, resBody = pcall(__ARCEUS_HTTP_GET, url)
+				if ok and type(resBody) == "string" and #resBody > 0 then
+					return { Success = true, StatusCode = 200, Body = resBody }
+				end
+			end
+
+			return false, "Requests are not supported by the executor."
+		end]]
 
 -- Framework http:Get only tries _game:HttpGet(url, true), which returns nil on some executors.
 local OLD_HTTP_GET = [[		function http:Get(url: string)
@@ -252,6 +351,41 @@ local NEW_HTTP_GET = [[		function http:Get(url: string)
 			
 			return succ and res or nil
 		end]]
+
+-- Guard binding.Generate against missing frameGen or WritePixelsBuffer errors
+local OLD_ANIM_GENERATE = [[			for idx=0, data.ui, 1 do
+				local col, row = idx %data.fpr, wave.utils.maths.floor(idx /data.fpr)
+				local buff = buffer.create(data.resx * data.resy *4)
+
+				local function writePixel(idx: number, r: number, g: number, b: number, a: number)
+					buffer.writeu8(buff, idx, r); buffer.writeu8(buff, idx +1, g); buffer.writeu8(buff, idx +2, b); buffer.writeu8(buff, idx +3, a)
+				end
+
+				frameGen(writePixel, data.res, idx, data.efc)
+				edit:WritePixelsBuffer(Vector2.new(col *data.resx, row *data.resy), data.res, buff)
+			end]]
+
+local NEW_ANIM_GENERATE = [[			if type(frameGen) ~= "function" then return self end
+			for idx=0, data.ui, 1 do
+				if idx > 0 then task.wait() end
+				local col, row = idx %data.fpr, wave.utils.maths.floor(idx /data.fpr)
+				local buff = buffer.create(data.resx * data.resy *4)
+
+				local function writePixel(pidx: number, r: number, g: number, b: number, a: number)
+					buffer.writeu8(buff, pidx, r); buffer.writeu8(buff, pidx +1, g); buffer.writeu8(buff, pidx +2, b); buffer.writeu8(buff, pidx +3, a)
+				end
+
+				local okGen, genErr = pcall(frameGen, writePixel, data.res, idx, data.efc)
+				if not okGen then
+					warn("[ArceusUI Loader] frameGen error: " .. tostring(genErr))
+					return self
+				end
+				local okWrite, writeErr = pcall(edit.WritePixelsBuffer, edit, Vector2.new(col *data.resx, row *data.resy), data.res, buff)
+				if not okWrite then
+					warn("[ArceusUI Loader] WritePixelsBuffer error: " .. tostring(writeErr))
+					return self
+				end
+			end]]
 
 -- Prevent getInfos() / auth:GetVersion() from looping forever when retries = 0 and request fails
 local OLD_GET_INFOS = [[	local getInfos = framework.protected:GCProtect(function()
@@ -277,6 +411,34 @@ local NEW_GET_INFOS = [[	local getInfos = framework.protected:GCProtect(function
 		return infos
 	end)]]
 
+-- Guard LoadUrl against nil/false res when retries are exhausted, and DownloadFile fallback
+local OLD_LOAD_URL = [[		urlAttemp:Fire(url, c, res.Body)
+		return res.Body
+	end]]
+
+local NEW_LOAD_URL = [[		local body = type(res) == "table" and res.Body or nil
+		urlAttemp:Fire(url, c, body)
+		return body
+	end]]
+
+local OLD_DOWNLOAD_FILE = [[	function exploit:DownloadFile(path: string)
+		local res = framework.utils.http:Request(`{endpoints.arceus_v}{path}`)
+		return res and res.Body or false
+	end]]
+
+local NEW_DOWNLOAD_FILE = [[	function exploit:DownloadFile(path: string)
+		local url = `{endpoints.arceus_v}{path}`
+		local res = framework.utils.http:Request(url)
+		local body = type(res) == "table" and res.Body or framework.utils.http:Get(url)
+		if type(body) == "string" and #body > 8 and not body:find("404: Not Found", 1, true) and not body:lower():find("<!doctype html", 1, true) then
+			return body
+		end
+		return false
+	end]]
+
+local OLD_INIT_LUA = [[	pcall(function() loadstring(game:HttpGet(`{endpoints.arceus_neo}/init.lua`))() end)]]
+local NEW_INIT_LUA = [[	pcall(function() loadstring(__ARCEUS_HTTP_GET(`{endpoints.arceus_neo}/init.lua`))() end)]]
+
 local OLD_PLUGINS = [[	local plugins = framework.protected:IsStudio() and require(script.Parent.Parent:WaitForChild("Arceus Plugins"):WaitForChild("Loader")) or
 		loadstring(framework.utils.http:Get(`{endpoints.arceus_neo}/plugin-loader`))(framework)]]
 
@@ -289,7 +451,15 @@ local NEW_PLUGINS = [[	local plugins = framework.protected:IsStudio() and requir
 				if ok and type(res) == "table" then return res end
 			end
 			warn("[ArceusUI Loader] plugin-loader unavailable, continuing without plugins")
-			return {}
+			return {
+				OnPluginAdded = framework.signals.newEvent(),
+				OnPluginAtached = framework.signals.newEvent(),
+				OnPluginDetached = framework.signals.newEvent(),
+				OnPluginLoaded = framework.signals.newEvent(),
+				Load = function() end,
+				Add = function() end,
+				GetSaved = function() return {} end,
+			}
 		end)()]]
 
 local PLUGINS_DISABLED = [[	local plugins = {
@@ -297,7 +467,9 @@ local PLUGINS_DISABLED = [[	local plugins = {
 		OnPluginAtached = framework.signals.newEvent(),
 		OnPluginDetached = framework.signals.newEvent(),
 		OnPluginLoaded = framework.signals.newEvent(),
-		Load = function() end
+		Load = function() end,
+		Add = function() end,
+		GetSaved = function() return {} end,
 	}]]
 
 local OLD_LOAD_PLUGINS = [[		task.spawn(loadPlugins)]]
@@ -318,17 +490,7 @@ local NEW_ANIM_COMPUTE = [[			data.fpr = wave.utils.maths.floor(configs.md /data
 			data.fpr = wave.utils.maths.max(1, wave.utils.maths.min(data.fpr, data.efc))
 			data.ui = data.efc -1]]
 
--- Yield between generated frames so mobile UI stays responsive when frames > 1
-local OLD_ANIM_GEN_LOOP = [[			for idx=0, data.ui, 1 do
-				local col, row = idx %data.fpr, wave.utils.maths.floor(idx /data.fpr)]]
-
-local NEW_ANIM_GEN_LOOP = [[			for idx=0, data.ui, 1 do
-				if idx > 0 then task.wait() end
-				local col, row = idx %data.fpr, wave.utils.maths.floor(idx /data.fpr)]]
-
--- Mobile AddAnimation: keeps the 100% ORIGINAL Arceus X v5 shaders & appearance.
--- By default uses compact local sprites (no 39.3 MB download). Set
--- getgenv().__ARCEUS_MOBILE_USE_RAW = true to use the original axv5/raw/* files.
+-- Desktop AddAnimation: guard nil raws directory and fallback cleanly when raw download fails
 local OLD_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {any}, frameGen: (idx: number, frames: number) -> buffer, priority: number, ...: any)
 	local quality = utils.framework.settings:GetDefaultSetting("Anim_Quality")
 	local res = options.Resolution
@@ -371,7 +533,49 @@ local OLD_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {an
 	return anim
 end]]
 
-local NEW_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {any}, frameGen: (idx: number, frames: number) -> buffer, priority: number, ...: any)
+local DESKTOP_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {any}, frameGen: (idx: number, frames: number) -> buffer, priority: number, ...: any)
+	local quality = utils.framework.settings:GetDefaultSetting("Anim_Quality")
+	local res = options.Resolution
+
+	options.Resolution = res or self:GetAnimationResolution(quality)
+	options.Density = options.Density or self:GetAnimationDensity(quality, options.Duration)
+
+	local raws = utils.framework.storage:GetDirectory("raw")
+	local content = options.raw
+
+	if not content and raws and not raws:IsFile(id) and not utils.framework.protected:IsStudio() then
+		local downloaded = utils.framework.dependencies.exploit:DownloadFile(`/raw/{id}`)
+		if downloaded then
+			pcall(raws.WriteFile, raws, id, downloaded)
+			content = downloaded
+		end
+	end
+
+	local savedRaw = (not content and raws and raws:IsFile(id)) and raws:ReadFile(id) or ""
+	local anim = utils.framework.animator.fromRaw(id, options, content or savedRaw or "", frameGen)
+	anim.RenderOnLoad = options.RenderOnLoad
+	anim.Duration = options.Duration
+	anim.FixedResolution = res
+
+	for _, tag in ipairs(options.Tags or {}) do
+		utils.animsTags[tag] = utils.animsTags[tag] or {}
+		utils.framework.utils.tables.insert(utils.animsTags[tag], anim)
+	end
+
+	function anim:Save()
+		if not anim.Loaded or not raws then return end
+		local raw = anim:GetRaw()
+		if raw then pcall(raws.WriteFile, raws, id, raw) end
+	end
+
+	utils.framework.utils.tables.insert(utils.anims, anim)
+	return anim
+end]]
+
+-- Mobile AddAnimation: keeps the 100% ORIGINAL Arceus X v5 shaders & appearance.
+-- By default uses compact local sprites (no 39.3 MB download). Set
+-- getgenv().__ARCEUS_MOBILE_USE_RAW = true to use the original axv5/raw/* files.
+local MOBILE_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {any}, frameGen: (idx: number, frames: number) -> buffer, priority: number, ...: any)
 	-- Skip unused intro overlay when User_Intro is disabled on mobile
 	if id == "BackgroundOverlay" and not utils.framework.settings:GetSetting("User_Intro") then
 		return nil
@@ -388,11 +592,11 @@ local NEW_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {an
 		options.Resolution = res or self:GetAnimationResolution(quality)
 		options.Density = options.Density or self:GetAnimationDensity(quality, options.Duration)
 
-		if not content and not raws:IsFile(id) and not utils.framework.protected:IsStudio() then
+		if not content and raws and not raws:IsFile(id) and not utils.framework.protected:IsStudio() then
 			if g.__ARCEUS_LOG_STEP then g.__ARCEUS_LOG_STEP("download: " .. tostring(id)) end
 			local downloaded = utils.framework.dependencies.exploit:DownloadFile(`/raw/{id}`)
 			if downloaded then
-				raws:WriteFile(id, downloaded)
+				pcall(raws.WriteFile, raws, id, downloaded)
 				content = downloaded
 			end
 		end
@@ -417,7 +621,8 @@ local NEW_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {an
 	end
 
 	if g.__ARCEUS_LOG_STEP then g.__ARCEUS_LOG_STEP("fromRaw: " .. tostring(id)) end
-	local anim = utils.framework.animator.fromRaw(id, options, content or (useRaw and raws:ReadFile(id) or ""), frameGen)
+	local savedRaw = (useRaw and raws and raws:IsFile(id)) and raws:ReadFile(id) or ""
+	local anim = utils.framework.animator.fromRaw(id, options, content or savedRaw or "", frameGen)
 	anim.RenderOnLoad = options.RenderOnLoad
 	anim.Duration = options.Duration
 	anim.FixedResolution = options.Resolution
@@ -428,15 +633,16 @@ local NEW_ADD_ANIMATION = [[function utils:AddAnimation(id: string, options: {an
 	end
 
 	function anim:Save()
-		if not useRaw or not anim.Loaded then return end
-		raws:WriteFile(id, anim:GetRaw())
+		if not useRaw or not anim.Loaded or not raws then return end
+		local raw = anim:GetRaw()
+		if raw then pcall(raws.WriteFile, raws, id, raw) end
 	end
 
 	utils.framework.utils.tables.insert(utils.anims, anim)
 	return anim
 end]]
 
--- Mobile LoadAnimations: exact original rendering with pacing + crash step logging
+-- Protected LoadAnimations for BOTH Desktop and Mobile: prevents one failed sprite from aborting all others
 local OLD_LOAD_ANIMS = [[function this:LoadAnimations()
 	for _, anim in ipairs(utils.anims) do
 		if not anim.Loaded then
@@ -455,7 +661,8 @@ end]]
 local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
 	local g = typeof(getgenv) == "function" and getgenv() or _G
 	local log = g.__ARCEUS_LOG_STEP
-	local useRaw = g.__ARCEUS_MOBILE_USE_RAW == true
+	local isMobile = g.__ARCEUS_MOBILE_LITE == true
+	local useRaw = (not isMobile) or (g.__ARCEUS_MOBILE_USE_RAW == true)
 
 	for _, anim in ipairs(utils.anims) do
 		if not anim.Loaded then
@@ -468,7 +675,7 @@ local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
 				pcall(anim.Save, anim)
 			end
 			if log then log("generate_done: " .. tostring(anim.id) .. " loaded=" .. tostring(anim.Loaded)) end
-			task.wait(0.08)
+			task.wait(isMobile and 0.08 or 0.02)
 		end
 
 		if anim.Loaded and anim.RenderOnLoad then
@@ -495,6 +702,9 @@ local NEW_AUTO_CLOSE = [[					local main = ui:Get("MainFrame")
 					if main and main.instance then
 						main.instance.Visible = true
 						main.instance.GroupTransparency = 0
+					end
+					for _, anim in ipairs(utils:GetAnimationByTag("MainFrame")) do
+						pcall(anim.Render, anim)
 					end]]
 
 -- Guard Anim_Quality setting handler (also avoids FixedResolution Vector2 crash)
@@ -510,7 +720,7 @@ local OLD_ANIM_QUALITY_HANDLER = [[		for _, anim in ipairs(utils.anims) do
 local NEW_ANIM_QUALITY_HANDLER = [[		for _, anim in ipairs(utils.anims) do
 			if not anim.Loaded then
 				pcall(anim.Generate, anim)
-				task.wait(0.08)
+				task.wait(0.04)
 			end
 			if anim.Loaded and anim.RenderOnLoad then pcall(anim.Render, anim) end
 		end]]
@@ -521,7 +731,7 @@ local OLD_USER_INTRO = [[			User_Intro = true,]]
 local NEW_USER_INTRO = [[			User_Intro = false,]]
 
 -- Framework ProtectTable(wave) / deepForeach / deepCopy have no cycle guard either.
--- On some mobile executors, wave.env contains cyclic globals -> "stack overflow".
+-- On some executors, wave.env contains cyclic globals -> "stack overflow".
 local OLD_PROTECT_DECL = [[	local protected, references, functions = {}, {}, {}]]
 local NEW_PROTECT_DECL = [[	local protected, references, functions, protectSeen = {}, {}, {}, {}]]
 
@@ -641,28 +851,35 @@ end
 local fw = sources["ArceusFramework.lua"]
 local ui = sources["ArceusUI.patched.lua"]
 
--- Always: cycle guards + HTTP safety + plugin-loader guard + non-infinite configs fetch
+-- Always: cycle guards + asset fallback + HTTP safety + animation safety + non-infinite configs fetch
 fw = apply(fw, OLD_RECURSIVE, MOBILE_LITE and SHALLOW_RECURSIVE or NEW_RECURSIVE, "env copy guard")
+fw = apply(fw, OLD_LISTFILES_TYPO, NEW_LISTFILES_TYPO, "fix env.listfiles typo")
 fw = apply(fw, OLD_PROTECT_DECL, NEW_PROTECT_DECL, "protectSeen upvalue")
 fw = apply(fw, OLD_DEEP, NEW_DEEP, "cycle-safe deepCopy/deepForeach")
 fw = apply(fw, OLD_PROTECT_TABLE, NEW_PROTECT_TABLE, "cycle-safe ProtectTable")
 fw = apply(fw, OLD_UTILS_DEEPCOPY, NEW_UTILS_DEEPCOPY, "cycle-safe utils.deepCopy")
 fw = apply(fw, OLD_UTILS_DEEPFOREACH, NEW_UTILS_DEEPFOREACH, "cycle-safe utils.deepForeach")
-fw = apply(fw, OLD_HTTP_REQUEST_ERR, NEW_HTTP_REQUEST_ERR, "safe http:Request error guard")
+fw = apply(fw, OLD_GET_UND_ASYNC, NEW_GET_UND_ASYNC, "pcall GetUndetectedContent async")
+fw = apply(fw, OLD_GET_INST_UND, NEW_GET_INST_UND, "fallback image when EditableImageAsync fails")
+fw = apply(fw, OLD_HTTP_REQUEST, NEW_HTTP_REQUEST, "safe http:Request with GET fallback")
 fw = apply(fw, OLD_HTTP_GET, NEW_HTTP_GET, "multi-method http:Get")
 fw = apply(fw, OLD_ANIM_COMPUTE, NEW_ANIM_COMPUTE, "compact sprite atlas width")
-fw = apply(fw, OLD_ANIM_GEN_LOOP, NEW_ANIM_GEN_LOOP, "yield between generated frames")
+fw = apply(fw, OLD_ANIM_GENERATE, NEW_ANIM_GENERATE, "safe animator Generate + yield")
 
+ui = apply(ui, OLD_INIT_LUA, NEW_INIT_LUA, "multi-method init.lua fetch")
+ui = apply(ui, OLD_LOAD_URL, NEW_LOAD_URL, "safe LoadUrl nil res.Body")
+ui = apply(ui, OLD_DOWNLOAD_FILE, NEW_DOWNLOAD_FILE, "safe DownloadFile with 404 check")
 ui = apply(ui, OLD_GET_INFOS, NEW_GET_INFOS, "bounded configs.json retry")
 ui = apply(ui, OLD_PLUGINS, MOBILE_LITE and PLUGINS_DISABLED or NEW_PLUGINS,
     MOBILE_LITE and "skip plugins (mobile)" or "guarded plugin-loader")
+ui = apply(ui, OLD_ADD_ANIMATION, MOBILE_LITE and MOBILE_ADD_ANIMATION or DESKTOP_ADD_ANIMATION,
+    MOBILE_LITE and "original shaders (compact mobile mode)" or "safe AddAnimation (desktop)")
+ui = apply(ui, OLD_LOAD_ANIMS, NEW_LOAD_ANIMS, "paced LoadAnimations with pcall & log")
+ui = apply(ui, OLD_CALL_LOAD_ANIMS, NEW_CALL_LOAD_ANIMS, "show UI before generating sprites")
+ui = apply(ui, OLD_ANIM_QUALITY_HANDLER, NEW_ANIM_QUALITY_HANDLER, "safe Anim_Quality handler")
 
 if MOBILE_LITE then
-    ui = apply(ui, OLD_ADD_ANIMATION, NEW_ADD_ANIMATION, "original shaders (compact mobile mode)")
-    ui = apply(ui, OLD_LOAD_ANIMS, NEW_LOAD_ANIMS, "paced LoadAnimations with crash log")
-    ui = apply(ui, OLD_CALL_LOAD_ANIMS, NEW_CALL_LOAD_ANIMS, "show UI before generating sprites")
     ui = apply(ui, OLD_AUTO_CLOSE, NEW_AUTO_CLOSE, "open MainFrame on startup (mobile)")
-    ui = apply(ui, OLD_ANIM_QUALITY_HANDLER, NEW_ANIM_QUALITY_HANDLER, "safe Anim_Quality handler (mobile)")
     ui = apply(ui, OLD_ANIM_QUALITY, NEW_ANIM_QUALITY, "low animation quality")
     ui = apply(ui, OLD_USER_INTRO, NEW_USER_INTRO, "skip intro")
     ui = apply(ui, OLD_LOAD_PLUGINS, NEW_LOAD_PLUGINS, "skip plugin catalog")
