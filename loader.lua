@@ -365,6 +365,7 @@ local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
 	pcall(function()
 		local ui = utils.ui
 		if not ui then return end
+		local TweenService = game:GetService("TweenService")
 
 		local function getInst(id)
 			local obj = ui:Get(id)
@@ -380,24 +381,28 @@ local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
 		end
 
 		local function ensureStroke(inst, color, thickness, transparency)
-			if not inst:FindFirstChildOfClass("UIStroke") then
-				local s = Instance.new("UIStroke")
+			local s = inst:FindFirstChildOfClass("UIStroke")
+			if not s then
+				s = Instance.new("UIStroke")
 				s.Color = color
 				s.Thickness = thickness
 				s.Transparency = transparency
 				s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 				s.Parent = inst
 			end
+			return s
 		end
 
 		local function ensureGradient(inst, colors, rotation, transparency)
-			if not inst:FindFirstChildOfClass("UIGradient") then
-				local g = Instance.new("UIGradient")
+			local g = inst:FindFirstChildOfClass("UIGradient")
+			if not g then
+				g = Instance.new("UIGradient")
 				g.Color = colors
 				g.Rotation = rotation or 45
 				if transparency then g.Transparency = transparency end
 				g.Parent = inst
 			end
+			return g
 		end
 
 		local function ensureRatio(inst)
@@ -408,32 +413,69 @@ local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
 			end
 		end
 
-		-- Main window background + dark-red glow
+		local function tweenRotate(grad, duration)
+			if not grad then return end
+			pcall(function()
+				TweenService:Create(
+					grad,
+					TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut, -1, false),
+					{ Rotation = grad.Rotation + 360 }
+				):Play()
+			end)
+		end
+
+		local function tweenPulseStroke(stroke, targetTransparency, duration)
+			if not stroke then return end
+			pcall(function()
+				TweenService:Create(
+					stroke,
+					TweenInfo.new(duration, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+					{ Transparency = targetTransparency }
+				):Play()
+			end)
+		end
+
+		local function tweenShimmer(grad, duration)
+			if not grad then return end
+			pcall(function()
+				grad.Offset = Vector2.new(-0.25, -0.25)
+				TweenService:Create(
+					grad,
+					TweenInfo.new(duration, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+					{ Offset = Vector2.new(0.25, 0.25) }
+				):Play()
+			end)
+		end
+
+		-- Main window background + animated dark-red glow
 		local bgGlow = getInst("BackgroundGlow")
 		if bgGlow then
-			bgGlow.BackgroundColor3 = Color3.fromRGB(10, 10, 14)
-			bgGlow.BackgroundTransparency = 0.08
+			bgGlow.BackgroundColor3 = Color3.fromRGB(16, 12, 16)
+			bgGlow.BackgroundTransparency = 0.06
 			ensureCorner(bgGlow, UDim.new(0.075, 0))
-			ensureGradient(bgGlow, ColorSequence.new({
-				ColorSequenceKeypoint.new(0, Color3.fromRGB(32, 8, 12)),
-				ColorSequenceKeypoint.new(0.5, Color3.fromRGB(10, 10, 14)),
-				ColorSequenceKeypoint.new(1, Color3.fromRGB(18, 6, 10)),
+			local g = ensureGradient(bgGlow, ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(58, 10, 18)),
+				ColorSequenceKeypoint.new(0.5, Color3.fromRGB(12, 12, 16)),
+				ColorSequenceKeypoint.new(1, Color3.fromRGB(36, 8, 16)),
 			}), 135)
-			ensureStroke(bgGlow, Color3.fromRGB(219, 0, 0), 1.5, 0.55)
+			local s = ensureStroke(bgGlow, Color3.fromRGB(219, 0, 0), 1.8, 0.35)
+			tweenRotate(g, 9)
+			tweenPulseStroke(s, 0.72, 2.2)
 		end
 
 		-- Starting screen splash background
 		local startScreen = getInst("StartingScreen")
 		if startScreen then
-			startScreen.BackgroundColor3 = Color3.fromRGB(12, 12, 16)
-			startScreen.BackgroundTransparency = 0.15
-			ensureGradient(startScreen, ColorSequence.new({
-				ColorSequenceKeypoint.new(0, Color3.fromRGB(40, 8, 14)),
+			startScreen.BackgroundColor3 = Color3.fromRGB(14, 12, 18)
+			startScreen.BackgroundTransparency = 0.12
+			local g = ensureGradient(startScreen, ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(52, 10, 18)),
 				ColorSequenceKeypoint.new(1, Color3.fromRGB(10, 10, 14)),
 			}), 45)
+			tweenRotate(g, 8)
 		end
 
-		-- Glass card panels
+		-- Glass card panels with subtle shimmer
 		local panels = {
 			"ProfilePanelBackground",
 			"HomeTipBackground",
@@ -444,54 +486,62 @@ local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
 		for _, id in ipairs(panels) do
 			local p = getInst(id)
 			if p then
-				p.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
-				p.BackgroundTransparency = 0.3
+				p.BackgroundColor3 = Color3.fromRGB(20, 18, 24)
+				p.BackgroundTransparency = 0.25
 				ensureCorner(p, UDim.new(0.08, 0))
-				ensureGradient(p, ColorSequence.new({
-					ColorSequenceKeypoint.new(0, Color3.fromRGB(28, 24, 28)),
-					ColorSequenceKeypoint.new(1, Color3.fromRGB(14, 14, 18)),
+				local g = ensureGradient(p, ColorSequence.new({
+					ColorSequenceKeypoint.new(0, Color3.fromRGB(40, 28, 34)),
+					ColorSequenceKeypoint.new(0.5, Color3.fromRGB(18, 18, 22)),
+					ColorSequenceKeypoint.new(1, Color3.fromRGB(26, 20, 28)),
 				}), 90)
-				ensureStroke(p, Color3.fromRGB(255, 255, 255), 1, 0.84)
+				local s = ensureStroke(p, Color3.fromRGB(255, 255, 255), 1, 0.8)
+				tweenShimmer(g, 4.5)
+				tweenPulseStroke(s, 0.9, 3.2)
 			end
 		end
 
-		-- AI panel & player overlays (keep clickable)
+		-- AI panel & player overlays (keep clickable, animated gradient)
 		for _, id in ipairs({ "AIPanelBackgroundOverlay", "AIPlayerBackgroundOverlay" }) do
 			local p = getInst(id)
 			if p then
-				p.BackgroundColor3 = Color3.fromRGB(26, 16, 24)
-				p.BackgroundTransparency = 0.65
+				p.BackgroundColor3 = Color3.fromRGB(28, 18, 28)
+				p.BackgroundTransparency = 0.45
 				ensureCorner(p, UDim.new(0.15, 0))
-				ensureGradient(p, ColorSequence.new({
+				local g = ensureGradient(p, ColorSequence.new({
 					ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 56, 105)),
 					ColorSequenceKeypoint.new(1, Color3.fromRGB(21, 166, 254)),
-				}), 35, NumberSequence.new(0.65))
-				ensureStroke(p, Color3.fromRGB(255, 110, 160), 1, 0.65)
+				}), 35, NumberSequence.new(0.25))
+				local s = ensureStroke(p, Color3.fromRGB(255, 110, 160), 1.2, 0.45)
+				tweenRotate(g, 6)
+				tweenPulseStroke(s, 0.78, 2)
 			end
 		end
 
-		-- Profile avatar rings
+		-- Profile avatar rings with breathing glow
 		for _, id in ipairs({ "PFPOverlay", "PFPOverlay2" }) do
 			local p = getInst(id)
 			if p then
 				p.BackgroundTransparency = 1
-				ensureStroke(p, Color3.fromRGB(219, 0, 0), 1.5, 0.2)
+				local s = ensureStroke(p, Color3.fromRGB(219, 0, 0), 1.8, 0.12)
+				tweenPulseStroke(s, 0.65, 1.8)
 			end
 		end
 
-		-- AI orb icons
+		-- AI orb icons with spinning neon gradient
 		for _, id in ipairs({ "AIIcon", "AIIcon2" }) do
 			local p = getInst(id)
 			if p then
 				p.BackgroundColor3 = Color3.fromRGB(255, 56, 105)
-				p.BackgroundTransparency = 0.2
+				p.BackgroundTransparency = 0.12
 				ensureCorner(p, UDim.new(1, 0))
 				ensureRatio(p)
-				ensureGradient(p, ColorSequence.new({
+				local g = ensureGradient(p, ColorSequence.new({
 					ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 56, 105)),
 					ColorSequenceKeypoint.new(1, Color3.fromRGB(21, 166, 254)),
 				}), 45)
-				ensureStroke(p, Color3.fromRGB(255, 255, 255), 1, 0.55)
+				local s = ensureStroke(p, Color3.fromRGB(255, 255, 255), 1, 0.45)
+				tweenRotate(g, 3.5)
+				tweenPulseStroke(s, 0.78, 1.6)
 			end
 		end
 
@@ -499,33 +549,37 @@ local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
 		local closeBtn = getInst("CloseButton")
 		if closeBtn then
 			closeBtn.BackgroundColor3 = Color3.fromRGB(235, 50, 50)
-			closeBtn.BackgroundTransparency = 0.1
+			closeBtn.BackgroundTransparency = 0.08
 			ensureCorner(closeBtn, UDim.new(1, 0))
 			ensureRatio(closeBtn)
-			ensureStroke(closeBtn, Color3.fromRGB(255, 120, 120), 1, 0.4)
+			local s = ensureStroke(closeBtn, Color3.fromRGB(255, 140, 140), 1.2, 0.25)
+			tweenPulseStroke(s, 0.65, 2)
 		end
 
 		local maxBtn = getInst("MaximizeButton")
 		if maxBtn then
 			maxBtn.BackgroundColor3 = Color3.fromRGB(88, 178, 255)
-			maxBtn.BackgroundTransparency = 0.1
+			maxBtn.BackgroundTransparency = 0.08
 			ensureCorner(maxBtn, UDim.new(1, 0))
 			ensureRatio(maxBtn)
-			ensureStroke(maxBtn, Color3.fromRGB(160, 215, 255), 1, 0.4)
+			local s = ensureStroke(maxBtn, Color3.fromRGB(160, 220, 255), 1.2, 0.25)
+			tweenPulseStroke(s, 0.65, 2.2)
 		end
 
-		-- Floating minimize button & sub-icons
+		-- Floating minimize button & sub-icons with animated red orb
 		local ficon = getInst("FloatingIcon")
 		if ficon then
-			ficon.BackgroundColor3 = Color3.fromRGB(22, 16, 20)
-			ficon.BackgroundTransparency = 0.08
+			ficon.BackgroundColor3 = Color3.fromRGB(28, 16, 22)
+			ficon.BackgroundTransparency = 0.06
 			ensureCorner(ficon, UDim.new(1, 0))
 			ensureRatio(ficon)
-			ensureGradient(ficon, ColorSequence.new({
-				ColorSequenceKeypoint.new(0, Color3.fromRGB(58, 14, 22)),
-				ColorSequenceKeypoint.new(1, Color3.fromRGB(14, 14, 18)),
+			local g = ensureGradient(ficon, ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(95, 16, 28)),
+				ColorSequenceKeypoint.new(1, Color3.fromRGB(16, 14, 20)),
 			}), 135)
-			ensureStroke(ficon, Color3.fromRGB(219, 0, 0), 2, 0.15)
+			local s = ensureStroke(ficon, Color3.fromRGB(219, 0, 0), 2, 0.1)
+			tweenRotate(g, 5)
+			tweenPulseStroke(s, 0.55, 1.8)
 		end
 
 		for _, id in ipairs({
@@ -537,23 +591,25 @@ local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
 		}) do
 			local p = getInst(id)
 			if p then
-				p.BackgroundColor3 = Color3.fromRGB(28, 20, 26)
-				p.BackgroundTransparency = 0.15
+				p.BackgroundColor3 = Color3.fromRGB(32, 20, 28)
+				p.BackgroundTransparency = 0.12
 				ensureCorner(p, UDim.new(1, 0))
 				ensureRatio(p)
-				ensureStroke(p, Color3.fromRGB(219, 0, 0), 1, 0.45)
+				local s = ensureStroke(p, Color3.fromRGB(219, 0, 0), 1.2, 0.3)
+				tweenPulseStroke(s, 0.68, 2.4)
 			end
 		end
 	end)
 	utils.animsInitialized = true
 end]]
 
--- Native styling takes < 2 ms, no thread race needed
-local OLD_CALL_LOAD_ANIMS = [[	libgui:LoadAnimations()
-	ui:SetEnabled(true)]]
-
-local NEW_CALL_LOAD_ANIMS = [[	libgui:LoadAnimations()
-	ui:SetEnabled(true)]]
+-- Open MainFrame immediately after StartingScreen closes instead of auto-minimizing
+local OLD_AUTO_CLOSE = [[					task.delay(1.1, ui.close)]]
+local NEW_AUTO_CLOSE = [[					local main = ui:Get("MainFrame")
+					if main and main.instance then
+						main.instance.Visible = true
+						main.instance.GroupTransparency = 0
+					end]]
 
 -- Avoid crashing/freezing when changing Anim_Quality on mobile (also fixes FixedResolution Vector2 bug)
 local OLD_ANIM_QUALITY_HANDLER = [[		for _, anim in ipairs(utils.anims) do
@@ -712,7 +768,8 @@ ui = apply(ui, OLD_PLUGINS, MOBILE_LITE and PLUGINS_DISABLED or NEW_PLUGINS,
 
 if MOBILE_LITE then
     ui = apply(ui, OLD_ADD_ANIMATION, NEW_ADD_ANIMATION, "disable EditableImage animations (mobile)")
-    ui = apply(ui, OLD_LOAD_ANIMS, NEW_LOAD_ANIMS, "native mobile backgrounds/decorations")
+    ui = apply(ui, OLD_LOAD_ANIMS, NEW_LOAD_ANIMS, "animated native mobile backgrounds/decorations")
+    ui = apply(ui, OLD_AUTO_CLOSE, NEW_AUTO_CLOSE, "open MainFrame on startup (mobile)")
     ui = apply(ui, OLD_ANIM_QUALITY_HANDLER, NEW_ANIM_QUALITY_HANDLER, "safe Anim_Quality handler (mobile)")
     ui = apply(ui, OLD_ANIM_QUALITY, NEW_ANIM_QUALITY, "low animation quality")
     ui = apply(ui, OLD_USER_INTRO, NEW_USER_INTRO, "skip intro")
