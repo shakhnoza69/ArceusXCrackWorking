@@ -245,6 +245,115 @@ local NEW_ANIM_QUALITY = [[			Anim_Quality = "Low",]]
 local OLD_USER_INTRO = [[			User_Intro = true,]]
 local NEW_USER_INTRO = [[			User_Intro = false,]]
 
+-- Framework ProtectTable(wave) / deepForeach / deepCopy have no cycle guard either.
+-- On Fluxus, wave.env contains cyclic globals -> "ArceusFramework.lua:621: stack overflow".
+local OLD_PROTECT_DECL = [[	local protected, references, functions = {}, {}, {}]]
+local NEW_PROTECT_DECL = [[	local protected, references, functions, protectSeen = {}, {}, {}, {}]]
+
+local OLD_DEEP = [[	local function deepCopy(data: SharedTable)
+		local copy = {}
+		for key, value in pairs(data) do
+			copy[key] = typeof(value) == "table" and deepCopy(value) or value
+		end
+
+		return copy
+	end
+	
+	local function deepForeach(x: {any}, funct: (key: any, value: any) -> ())
+		for i, v in pairs(x) do
+			if typeof(v) == "table" then
+				deepForeach(v, funct)
+			else
+				funct(i, v)
+			end
+		end
+	end]]
+
+local NEW_DEEP = [[	local function deepCopy(data: SharedTable)
+		local seen = {}
+		local function walk(t: SharedTable)
+			if seen[t] then return seen[t] end
+			local copy = {}
+			seen[t] = copy
+			for key, value in pairs(t) do
+				copy[key] = typeof(value) == "table" and walk(value) or value
+			end
+			return copy
+		end
+		return walk(data)
+	end
+	
+	local function deepForeach(x: {any}, funct: (key: any, value: any) -> ())
+		local seen = {}
+		local function walk(t: {any})
+			if seen[t] then return end
+			seen[t] = true
+			for i, v in pairs(t) do
+				if typeof(v) == "table" then
+					walk(v)
+				else
+					funct(i, v)
+				end
+			end
+		end
+		walk(x)
+	end]]
+
+local OLD_PROTECT_TABLE = [[	function protected:ProtectTable(data: {any})
+		self:GCProtect(data)]]
+local NEW_PROTECT_TABLE = [[	function protected:ProtectTable(data: {any})
+		if protectSeen[data] then return data end
+		protectSeen[data] = true
+		self:GCProtect(data)]]
+
+local OLD_UTILS_DEEPCOPY = [[		tables.deepCopy = LPH_NO_VIRTUALIZE(function(data: {any})
+			local copy = {}
+
+			for key, value in pairs(data) do
+				copy[key] = typeof(value) == "table" and tables.deepCopy(value) or value
+			end
+
+			return copy
+		end)]]
+local NEW_UTILS_DEEPCOPY = [[		tables.deepCopy = LPH_NO_VIRTUALIZE(function(data: {any})
+			local seen = {}
+			local function walk(t: {any})
+				if seen[t] then return seen[t] end
+				local copy = {}
+				seen[t] = copy
+				for key, value in pairs(t) do
+					copy[key] = typeof(value) == "table" and walk(value) or value
+				end
+				return copy
+			end
+			return walk(data)
+		end)]]
+
+local OLD_UTILS_DEEPFOREACH = [[		tables.deepForeach = LPH_NO_VIRTUALIZE(function(x: {any}, funct: (key: any, value: any) -> ())
+			for i, v in pairs(x) do
+				if typeof(v) == "table" then
+					tables.deepForeach(v, funct)
+				else
+					funct(i, v)
+				end
+			end
+		end)]]
+local NEW_UTILS_DEEPFOREACH = [[		tables.deepForeach = LPH_NO_VIRTUALIZE(function(x: {any}, funct: (key: any, value: any) -> ())
+			local seen = {}
+			local function walk(t: {any})
+				if seen[t] then return end
+				seen[t] = true
+				for i, v in pairs(t) do
+					if typeof(v) == "table" then
+						walk(v)
+					else
+						funct(i, v)
+					end
+				end
+			end
+			walk(x)
+		end)]]
+
 local FILES = { "ArceusFramework.lua", "adapter.lua", "spdm-fs.lua", "ArceusUI.patched.lua" }
 local sources = {}
 
@@ -258,6 +367,11 @@ local ui = sources["ArceusUI.patched.lua"]
 
 -- Always: fix env copy stack overflow + http:Get + plugin-loader nil call
 fw = apply(fw, OLD_RECURSIVE, MOBILE_LITE and SHALLOW_RECURSIVE or NEW_RECURSIVE, "env copy guard")
+fw = apply(fw, OLD_PROTECT_DECL, NEW_PROTECT_DECL, "protectSeen upvalue")
+fw = apply(fw, OLD_DEEP, NEW_DEEP, "cycle-safe deepCopy/deepForeach")
+fw = apply(fw, OLD_PROTECT_TABLE, NEW_PROTECT_TABLE, "cycle-safe ProtectTable")
+fw = apply(fw, OLD_UTILS_DEEPCOPY, NEW_UTILS_DEEPCOPY, "cycle-safe utils.deepCopy")
+fw = apply(fw, OLD_UTILS_DEEPFOREACH, NEW_UTILS_DEEPFOREACH, "cycle-safe utils.deepForeach")
 fw = apply(fw, OLD_HTTP_GET, NEW_HTTP_GET, "multi-method http:Get")
 ui = apply(ui, OLD_PLUGINS, MOBILE_LITE and PLUGINS_DISABLED or NEW_PLUGINS,
     MOBILE_LITE and "skip plugins (mobile)" or "guarded plugin-loader")
