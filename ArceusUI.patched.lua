@@ -8046,7 +8046,7 @@ function this:Draw(framework) -- Enables roblox studio suggestions
 		Position = UDim2.fromScale(.125, .35),
 		Size = UDim2.fromScale(.26, .085),
 		BackgroundTransparency = 1,
-		Text = "Arceus X v5",
+		Text = "Cracked by Shahsy",
 		TextScaled = true,
 
 		Tags = {"Fonts_Title", "Colors_Text_Primary"},
