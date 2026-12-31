@@ -2,6 +2,7 @@
     Arceus UI loadstring loader (raw GitHub -> executor)
     Repo: https://github.com/shakhnoza69/ArceusXCrackWorking
     Paste into Arceus X (or any executor with game:HttpGet / request).
+    Auto-enables MOBILE_LITE on iOS/Android to avoid OOM crashes.
 ]]
 
 local BASE = "https://raw.githubusercontent.com/shakhnoza69/ArceusXCrackWorking/main"
@@ -24,10 +25,20 @@ if not writefile then function writefile(...) end end
 if not readfile then function readfile() return "" end end
 if not syn then syn = {} end
 
+local okPlatform, platform = pcall(function()
+    return game:GetService("UserInputService"):GetPlatform()
+end)
+if not okPlatform then platform = Enum.Platform.Unknown end
+
+local MOBILE_LITE = genv.__ARCEUS_MOBILE_LITE == true
+    or platform == Enum.Platform.IOS
+    or platform == Enum.Platform.Android
+
 pcall(function()
     local _, name = identifyexecutor()
-    local platform = game:GetService("UserInputService"):GetPlatform()
-    print("[ArceusUI Loader] executor=" .. tostring(name) .. " platform=" .. tostring(platform))
+    print("[ArceusUI Loader] executor=" .. tostring(name)
+        .. " platform=" .. tostring(platform)
+        .. " mobile_lite=" .. tostring(MOBILE_LITE))
 end)
 
 local function httpGet(url)
@@ -63,15 +74,28 @@ local function httpGet(url)
     return body
 end
 
+-- Expose the working HTTP getter to the framework/UI (mobile-safe: tries all HTTP APIs)
+genv.__ARCEUS_HTTP_GET = httpGet
+_G.__ARCEUS_HTTP_GET = httpGet
+
 local function replacePlain(s, old, replacement)
     local a, b = string.find(s, old, 1, true)
     if not a then return s, false end
     return string.sub(s, 1, a - 1) .. replacement .. string.sub(s, b + 1), true
 end
 
--- Mobile compatibility: Fluxus / iOS / Android globals can contain cyclic tables.
--- The stock recursive({}, env.getgenv()) in ArceusFramework.lua:499 has no cycle guard
--- and dies with "stack overflow" at line 500. Patch it in memory before execution.
+local function apply(src, old, new, label)
+    local out, ok = replacePlain(src, old, new)
+    if ok then
+        print("[ArceusUI Loader] patch applied: " .. label)
+        return out
+    end
+    warn("[ArceusUI Loader] pattern not found: " .. label)
+    return src
+end
+
+-- Stock recursive({}, env.getgenv()) in ArceusFramework.lua:499 has no cycle guard
+-- and dies with "stack overflow" on mobile executors whose globals contain cyclic tables.
 local OLD_RECURSIVE = [[	local function recursive(dest: {any}, tab: SharedTable)
 		env.protectfunction(dest)
 		
@@ -100,6 +124,7 @@ local OLD_RECURSIVE = [[	local function recursive(dest: {any}, tab: SharedTable)
 		return dest
 	end]]
 
+-- Desktop: cycle-safe deep copy
 local NEW_RECURSIVE = [[	local recursive
 	local __copySeen, __copyDepth = {}, 0
 	function recursive(dest: {any}, tab: SharedTable)
@@ -133,6 +158,93 @@ local NEW_RECURSIVE = [[	local recursive
 		return dest
 	end]]
 
+-- Mobile: shallow copy only (no recursion, no duplication of large global tables)
+local SHALLOW_RECURSIVE = [[	local function recursive(dest: {any}, tab: SharedTable)
+		env.protectfunction(dest)
+		for name, closure in pairs(tab) do
+			if typeof(closure) == "function" then
+				dest[name] = env.GCProtectedFunction(closure)
+			elseif typeof(closure) == "Instance" then
+				local cloned = env.cloneref(closure)
+				env.protectfunction(cloned)
+				dest[name] = cloned
+			else
+				dest[name] = closure
+			end
+		end
+		return dest
+	end]]
+
+-- Framework http:Get only tries _game:HttpGet(url, true), which returns nil on Fluxus.
+local OLD_HTTP_GET = [[		function http:Get(url: string)
+			local succ, res = pcall(function()
+				return wave.protected:IsStudio() and HTTP_SERVICE:GetAsync(url) or _game:HttpGet(url, true)
+			end)
+			
+			return succ and res or nil
+		end]]
+
+local NEW_HTTP_GET = [[		function http:Get(url: string)
+			local succ, res = pcall(function()
+				return wave.protected:IsStudio() and HTTP_SERVICE:GetAsync(url) or __ARCEUS_HTTP_GET(url)
+			end)
+			
+			return succ and res or nil
+		end]]
+
+local OLD_PLUGINS = [[	local plugins = framework.protected:IsStudio() and require(script.Parent.Parent:WaitForChild("Arceus Plugins"):WaitForChild("Loader")) or
+		loadstring(framework.utils.http:Get(`{endpoints.arceus_neo}/plugin-loader`))(framework)]]
+
+local NEW_PLUGINS = [[	local plugins = framework.protected:IsStudio() and require(script.Parent.Parent:WaitForChild("Arceus Plugins"):WaitForChild("Loader")) or
+		(function()
+			local src = framework.utils.http:Get(`{endpoints.arceus_neo}/plugin-loader`)
+			local chunk = type(src) == "string" and loadstring(src)
+			if type(chunk) == "function" then
+				local ok, res = pcall(chunk, framework)
+				if ok and type(res) == "table" then return res end
+			end
+			warn("[ArceusUI Loader] plugin-loader unavailable, continuing without plugins")
+			return {}
+		end)()]]
+
+local PLUGINS_DISABLED = [[	local plugins = {}]]
+
+-- Mobile OOM fixes: ~45 MB of raw animation buffers downloaded + decoded at startup.
+local OLD_ANIM_DOWNLOAD = [[	if not content and not raws:IsFile(id) and not utils.framework.protected:IsStudio() then
+		local res = utils.framework.dependencies.exploit:DownloadFile(`/raw/{id}`)
+		if res then raws:WriteFile(id, res)
+			content = res
+		end
+	end]]
+
+local NEW_ANIM_DOWNLOAD = [[	-- MOBILE_LITE: skip raw animation downloads (saves ~45 MB RAM/disk)
+	content = "" ]]
+
+local OLD_LOAD_ANIMS = [[function this:LoadAnimations()
+	for _, anim in ipairs(utils.anims) do
+		if not anim.Loaded then
+			anim:Generate()
+			anim:Save()
+			task.wait()
+		end
+
+		if anim.RenderOnLoad then
+			anim:Render()
+		end
+	end
+	utils.animsInitialized = true
+end]]
+
+local NEW_LOAD_ANIMS = [[function this:LoadAnimations()
+	-- MOBILE_LITE: skip frame generation / rendering
+	utils.animsInitialized = true
+end]]
+
+local OLD_ANIM_QUALITY = [[			Anim_Quality = "High",]]
+local NEW_ANIM_QUALITY = [[			Anim_Quality = "Low",]]
+local OLD_USER_INTRO = [[			User_Intro = true,]]
+local NEW_USER_INTRO = [[			User_Intro = false,]]
+
 local FILES = { "ArceusFramework.lua", "adapter.lua", "spdm-fs.lua", "ArceusUI.patched.lua" }
 local sources = {}
 
@@ -141,14 +253,24 @@ for _, name in ipairs(FILES) do
     print("[ArceusUI Loader] fetched " .. name .. " (" .. #sources[name] .. " bytes)")
 end
 
--- Apply mobile patches in memory (and save patched copies to the workspace)
-local patchedFramework, okPatch = replacePlain(sources["ArceusFramework.lua"], OLD_RECURSIVE, NEW_RECURSIVE)
-if okPatch then
-    sources["ArceusFramework.lua"] = patchedFramework
-    print("[ArceusUI Loader] mobile patch applied: cycle-safe env copy")
-else
-    warn("[ArceusUI Loader] framework recursive() pattern not found; stack-overflow guard not applied")
+local fw = sources["ArceusFramework.lua"]
+local ui = sources["ArceusUI.patched.lua"]
+
+-- Always: fix env copy stack overflow + http:Get + plugin-loader nil call
+fw = apply(fw, OLD_RECURSIVE, MOBILE_LITE and SHALLOW_RECURSIVE or NEW_RECURSIVE, "env copy guard")
+fw = apply(fw, OLD_HTTP_GET, NEW_HTTP_GET, "multi-method http:Get")
+ui = apply(ui, OLD_PLUGINS, MOBILE_LITE and PLUGINS_DISABLED or NEW_PLUGINS,
+    MOBILE_LITE and "skip plugins (mobile)" or "guarded plugin-loader")
+
+if MOBILE_LITE then
+    ui = apply(ui, OLD_ANIM_DOWNLOAD, NEW_ANIM_DOWNLOAD, "skip animation downloads")
+    ui = apply(ui, OLD_LOAD_ANIMS, NEW_LOAD_ANIMS, "skip animation generation")
+    ui = apply(ui, OLD_ANIM_QUALITY, NEW_ANIM_QUALITY, "low animation quality")
+    ui = apply(ui, OLD_USER_INTRO, NEW_USER_INTRO, "skip intro")
 end
+
+sources["ArceusFramework.lua"] = fw
+sources["ArceusUI.patched.lua"] = ui
 
 -- Save copies into the executor workspace (used by the UI for configs/assets too)
 pcall(function() if makefolder then makefolder(DIR) end end)
@@ -161,7 +283,6 @@ end
 genv.__ARCEUS_LOADER_FILES = sources
 _G.__ARCEUS_LOADER_FILES = sources
 
-local ui = sources["ArceusUI.patched.lua"]
 for _, name in ipairs({ "adapter.lua", "ArceusFramework.lua", "spdm-fs.lua" }) do
     local oldCall = 'loadstring(readfile("' .. DIR .. '/' .. name .. '")'
     local newCall = 'loadstring(__ARCEUS_LOADER_FILES["' .. name .. '"]'
