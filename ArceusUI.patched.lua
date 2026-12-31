@@ -1702,7 +1702,7 @@ function this:Draw(framework) -- Enables roblox studio suggestions
 					task.wait(6)
 				end,
 
-				function() setLog("Launching…")
+				function() setLog("Cracked by fluxteam")
 					local tween = TweenInfo.new(1, Enum.EasingStyle.Sine, Enum.EasingDirection.In, 0, false, 0)
 					for _, id in ipairs({"ShadeTitle", "ShadeText"}) do
 						local obj = ui:Get(id)
